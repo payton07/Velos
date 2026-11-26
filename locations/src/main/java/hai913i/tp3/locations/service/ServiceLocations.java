@@ -5,14 +5,22 @@ import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.spi.LoggingEventBuilder;
 import org.springframework.stereotype.Service;
 
 import hai913i.tp3.locations.depot.LocationDepot;
 import hai913i.tp3.locations.domaine.Location;
 import hai913i.tp3.locations.domaine.Tarif;
 import hai913i.tp3.locations.parc.MouvementDistant;
+import hai913i.tp3.locations.parc.MouvementRefuse;
 import hai913i.tp3.locations.parc.ParcDistant;
+import hai913i.tp3.locations.parc.ParcIndisponible;
+import hai913i.tp3.locations.parc.ParcInjoignable;
+import hai913i.tp3.locations.parc.ParcReponseAnormale;
 import hai913i.tp3.locations.parc.StationDistante;
+import hai913i.tp3.locations.parc.StationInconnue;
 
 /**
  * Les règles de la location.
@@ -26,9 +34,24 @@ import hai913i.tp3.locations.parc.StationDistante;
  *
  * <p>Elle ignore qu'il existe un protocole HTTP.
  * Elle rend des objets du métier ou lève une faute du métier.</p>
+ *
+ * <p>Journalisation (grille A1, lignes 4, 6 et 7) : c'est la seule couche
+ * qui sache à quelle étape d'une opération on se trouve. On y écrit donc les jalons
+ * du métier ({@code location.ouverte}, {@code location.cloturee}, en INFO) et les
+ * échecs ({@code location.echec}, en WARN pour un refus, en ERROR pour une panne).
+ * On n'y écrit jamais l'adresse, le mot de passe, ni un objet entier.</p>
  */
 @Service
 public class ServiceLocations {
+
+    private static final Logger JOURNAL = LoggerFactory.getLogger(ServiceLocations.class);
+
+    /**
+     * Ce qu'on sait d'une faute connue : son motif, le service qui en est la cause,
+     * et s'il s'agit d'une panne (ERROR) ou d'un refus normal (WARN).
+     */
+    private record Motif(String code, String serviceEnCause, boolean panne) {
+    }
 
     private final LocationDepot depot;
     private final ParcDistant parc;
@@ -67,10 +90,27 @@ public class ServiceLocations {
      * @throws AbonneRefuse l'abonné n'a pas été reconnu
      */
     public Location ouvrir(String codeStation, String courriel, String motDePasse) {
-        String domaine = abonnes.verifier(courriel, motDePasse);
-        MouvementDistant mouvement = parc.retirer(codeStation);
-        return depot.ouvrir(mouvement.identifiantVelo(), codeStation,
-                            horloge.instant(), domaine);
+        //  Un try par étape : l'étape journalisée est celle où la faute est née.
+        String domaine;
+        try {
+            domaine = abonnes.verifier(courriel, motDePasse);
+        } catch (RuntimeException faute) {
+            throw echec("ouverture", "abonne", codeStation, faute);
+        }
+        MouvementDistant mouvement;
+        try {
+            mouvement = parc.retirer(codeStation);
+        } catch (RuntimeException faute) {
+            throw echec("ouverture", "retrait_parc", codeStation, faute);
+        }
+        Location location = depot.ouvrir(mouvement.identifiantVelo(), codeStation,
+                                         horloge.instant(), domaine);
+        //  Après l'enregistrement : la référence n'existe qu'à partir d'ici.
+        JOURNAL.atInfo().setMessage("location.ouverte")
+                .addKeyValue("location.reference", location.reference())
+                .addKeyValue("location.station_depart", location.codeDepart())
+                .log();
+        return location;
     }
 
     /**
@@ -82,15 +122,32 @@ public class ServiceLocations {
      * @throws LocationDejaCloturee   le vélo a déjà été rendu
      */
     public Location restituer(String reference, String codeStation) {
-        Location location = location(reference);
-        if (!location.enCours()) {
-            throw new LocationDejaCloturee(reference);
+        Location location;
+        try {
+            location = location(reference);
+            if (!location.enCours()) {
+                throw new LocationDejaCloturee(reference);
+            }
+        } catch (RuntimeException faute) {
+            throw echec("restitution", "registre", codeStation, faute);
         }
-        parc.deposer(codeStation, location.identifiantVelo());
+        try {
+            parc.deposer(codeStation, location.identifiantVelo());
+        } catch (RuntimeException faute) {
+            throw echec("restitution", "depot_parc", codeStation, faute);
+        }
         Instant fin = horloge.instant();
         int duree = Tarif.dureeMinutes(location.debut(), fin);
         BigDecimal montant = Tarif.montant(duree);
-        return depot.cloturer(reference, codeStation, fin, duree, montant);
+        Location cloturee = depot.cloturer(reference, codeStation, fin, duree, montant);
+        JOURNAL.atInfo().setMessage("location.cloturee")
+                .addKeyValue("location.reference", cloturee.reference())
+                .addKeyValue("location.station_depart", cloturee.codeDepart())
+                .addKeyValue("location.station_arrivee", cloturee.codeArrivee())
+                .addKeyValue("location.duree_minutes", cloturee.dureeMinutes())
+                .addKeyValue("location.montant", cloturee.montant())
+                .log();
+        return cloturee;
     }
 
     /**
@@ -107,5 +164,67 @@ public class ServiceLocations {
         int indice = parc.indiceRotation(location.codeDepart());
         int locationsDepuis = depot.comptePourDepart(location.codeDepart());
         return new Rapport(reference, location.codeDepart(), indice, locationsDepuis);
+    }
+
+    /**
+     * Journalise l'échec d'une opération, puis rend la faute pour qu'on la relance
+     * telle quelle (le comportement HTTP ne change donc pas).
+     *
+     * <p>Seules les fautes connues sont journalisées. Une faute inattendue (une panne
+     * de la base, par exemple) est relancée sans rien écrire : le serveur la journalise
+     * déjà en ERROR, et la classer ici sous une étape serait faux.</p>
+     */
+    private static RuntimeException echec(String operation, String etape, String station,
+                                          RuntimeException faute) {
+        Motif motif = motifDe(faute);
+        if (motif == null) {
+            return faute;
+        }
+        LoggingEventBuilder evenement = motif.panne() ? JOURNAL.atError() : JOURNAL.atWarn();
+        evenement = evenement.setMessage("location.echec")
+                .addKeyValue("location.operation", operation)
+                .addKeyValue("location.etape", etape)
+                .addKeyValue("location.motif", motif.code())
+                .addKeyValue("location.service_en_cause", motif.serviceEnCause())
+                .addKeyValue("location.station", station);
+        //  Pour une panne, l'exception est passée en dernier (setCause) : la pile est
+        //  imprimée. Pour un refus, elle n'apprendrait rien.
+        if (motif.panne()) {
+            evenement = evenement.setCause(faute);
+        }
+        evenement.log();
+        return faute;
+    }
+
+    /**
+     * La correspondance entre une faute et son motif, à un seul endroit.
+     * Les sous-classes de {@link ParcIndisponible} sont testées avant elle.
+     */
+    private static Motif motifDe(RuntimeException faute) {
+        if (faute instanceof AbonneRefuse) {
+            return new Motif("abonne_refuse", "locations", false);
+        }
+        if (faute instanceof LocationIntrouvable) {
+            return new Motif("location_introuvable", "locations", false);
+        }
+        if (faute instanceof LocationDejaCloturee) {
+            return new Motif("deja_cloturee", "locations", false);
+        }
+        if (faute instanceof StationInconnue) {
+            return new Motif("station_inconnue", "parc", false);
+        }
+        if (faute instanceof MouvementRefuse) {
+            return new Motif("mouvement_refuse", "parc", false);
+        }
+        if (faute instanceof ParcInjoignable) {
+            return new Motif("parc_injoignable", "parc", true);
+        }
+        if (faute instanceof ParcReponseAnormale) {
+            return new Motif("parc_reponse_anormale", "parc", true);
+        }
+        if (faute instanceof ParcIndisponible) {
+            return new Motif("parc_indisponible", "parc", false);
+        }
+        return null;
     }
 }
