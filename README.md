@@ -118,6 +118,9 @@ Le sujet dit ce qui est attendu.
 | Node        | **22.18.0** · npm **10.9.3**             |
 | Angular     | **21.2** · TypeScript **5.9**            |
 | Vitest      | **4.1.11** · jsdom **29.1.1**            |
+| Agent Java OpenTelemetry | **2.32.0** (`node resources/telecharger-agent.mjs`) |
+| OpenTelemetry Collector  | **0.162.0** (image Docker épinglée)         |
+| Jaeger                   | **2.22.0** (image Docker épinglée)          |
 
 Java 17 est le minimum.
 Node doit satisfaire `^20.19.0 || ^22.12.0 || ^24.0.0` (exigence d'Angular 21).
@@ -163,6 +166,23 @@ node scripts/demarrer.mjs parc -Dparc.consolidation-ms=1200
 ```
 
 Sous macOS, Linux et Git Bash, `sh scripts/demarrer.sh parc` fait la même chose.
+
+### Avec la chaîne d'observabilité (étape B1)
+
+Le Collector et Jaeger tournent dans Docker ; l'agent OpenTelemetry s'attache aux deux JVM avec `--agent`.
+L'ordre reste le même : la chaîne, puis le parc, puis les locations.
+
+```
+docker compose -f observabilite/docker-compose.yml up -d
+node resources/telecharger-agent.mjs          (une seule fois)
+node scripts/demarrer.mjs parc --agent        (terminal 1)
+node scripts/demarrer.mjs locations --agent   (terminal 2)
+node resources/scenarios.mjs
+node scripts/controler-traces.mjs
+```
+
+Les traces sont visibles sur **http://localhost:16686**.
+Pour arrêter : `Ctrl-C` dans les deux terminaux, puis `docker compose -f observabilite/docker-compose.yml down`.
 
 ---
 
