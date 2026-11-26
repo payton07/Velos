@@ -79,13 +79,57 @@ export async function attendrePortOuvert(port, secondes = 60) {
   return false;
 }
 
+/** Agent Java OpenTelemetry, téléchargé à la racine par resources/telecharger-agent.mjs. */
+export const AGENT = path.join(RACINE, 'opentelemetry-javaagent.jar');
+
+/**
+ * Options de la JVM qui attachent l'agent OpenTelemetry à un service (étape B1).
+ *
+ * <p>Fonction pure : elle ne vérifie pas que l'agent existe, c'est le rôle
+ * d'`argumentsJvm`.</p>
+ *
+ * @param nom le nom du service, qui devient son nom dans Jaeger
+ */
+export function optionsAgent(nom) {
+  return [
+    `-javaagent:${AGENT}`,
+    //  Un nom par service : c'est sous ce nom que Jaeger range les spans.
+    `-Dotel.service.name=${nom}`,
+    //  On exporte vers le Collector, jamais directement vers Jaeger.
+    //  Le protocole est écrit explicitement : l'agent 2.x exporte par défaut
+    //  en http/protobuf vers le port 4318, que le Collector n'ouvre pas en B1.
+    '-Dotel.exporter.otlp.endpoint=http://localhost:4317',
+    '-Dotel.exporter.otlp.protocol=grpc',
+    //  B1 ne porte que sur les traces : les journaux sont déjà écrits en
+    //  fichiers JSON (A2) et les métriques viendront à la partie D. Sans ces
+    //  deux options, l'agent tenterait de les exporter aussi.
+    '-Dotel.metrics.exporter=none',
+    '-Dotel.logs.exporter=none',
+    //  Le processeur de lots de l'agent envoie toutes les 5 s par défaut.
+    //  À 200 ms, une trace apparaît dans Jaeger en une demi-seconde environ.
+    '-Dotel.bsp.schedule.delay=200',
+    //  Même masquage qu'en A3 : si un de ces paramètres arrive dans une URL,
+    //  sa valeur est remplacée par REDACTED dans les attributs du span.
+    '-Dotel.instrumentation.sanitization.url.experimental.sensitive-query-parameters=motDePasse,courriel',
+    //  Sans cette option, la ressource de chaque span recopie la ligne de
+    //  commande entière de la JVM, le chemin de l'exécutable java (qui contient
+    //  le dossier du compte) et le nom de la machine. Rien de cela ne sert à
+    //  répondre aux questions d'exploitation : on ne l'envoie pas.
+    '-Dotel.resource.disabled.keys=process.command_args,process.command_line,process.executable.path,host.name',
+  ];
+}
+
 /**
  * Construit la ligne de commande de la JVM d'un service.
  *
  * <p>`jvmEnPlus` est recopié TEL QUEL avant `-jar`.
  * Tout argument supplémentaire donné sur la ligne de commande passe par là.</p>
+ *
+ * <p>Avec `{ agent: true }`, les options de l'agent sont insérées après le
+ * fichier de journal et avant `jvmEnPlus` : un argument supplémentaire peut
+ * donc les remplacer. Sans agent, la ligne est exactement celle d'avant B1.</p>
  */
-export async function argumentsJvm(nom, jvmEnPlus = []) {
+export async function argumentsJvm(nom, jvmEnPlus = [], { agent = false } = {}) {
   const service = SERVICES[nom];
   if (!service) {
     throw new Error(`service inconnu : ${nom} (parc ou locations)`);
@@ -94,6 +138,12 @@ export async function argumentsJvm(nom, jvmEnPlus = []) {
     throw new Error(
       `jar absent — construisez le service :\n` +
         `    mvn -f ${service.module}/pom.xml clean package`,
+    );
+  }
+  if (agent && !(await existe(AGENT))) {
+    throw new Error(
+      `agent OpenTelemetry absent (${AGENT}) : téléchargez-le depuis la racine :\n` +
+        '    node resources/telecharger-agent.mjs',
     );
   }
   //  UTF-8 de bout en bout, sinon la JVM écrit en Cp1252 sous Windows.
@@ -105,6 +155,7 @@ export async function argumentsJvm(nom, jvmEnPlus = []) {
     '-Dsun.stdout.encoding=UTF-8',
     '-Dsun.stderr.encoding=UTF-8',
     `-Dlogging.file.name=${fichierJournal(nom)}`,
+    ...(agent ? optionsAgent(nom) : []),
     ...jvmEnPlus,
     '-jar',
     service.jar,
