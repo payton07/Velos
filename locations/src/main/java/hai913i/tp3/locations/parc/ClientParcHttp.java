@@ -129,7 +129,15 @@ public class ClientParcHttp implements ParcDistant {
     }
 
     private static String detailDe(RestClientResponseException e) {
-        ProblemDetail probleme = e.getResponseBodyAs(ProblemDetail.class);
+        ProblemDetail probleme;
+        try {
+            probleme = e.getResponseBodyAs(ProblemDetail.class);
+        } catch (RuntimeException illisible) {
+            //  Corps qui n'est pas un ProblemDetail (une page HTML d'erreur, par
+            //  exemple) : sans cela, on rendait un 500 avec toute la pile au lieu
+            //  de la faute du parc attendue.
+            probleme = null;
+        }
         String detail = probleme == null ? null : probleme.getDetail();
         return detail == null ? e.getStatusText() : detail;
     }
