@@ -19,11 +19,16 @@ import org.springframework.web.client.RestClientResponseException;
  * Il traduit les codes de statut du parc en fautes du métier,
  * de sorte que la couche service n'ait jamais à lire un code HTTP.</p>
  *
- * <p>Deux situations sont distinguées :</p>
+ * <p>Trois situations sont distinguées :</p>
  * <ul>
- *   <li>le parc <b>a répondu</b>, et il a dit non ;</li>
- *   <li>le parc <b>n'a pas répondu</b> (arrêté, injoignable, trop lent).</li>
+ *   <li>le parc <b>a répondu</b>, et il a dit non (404, 409, 503) ;</li>
+ *   <li>le parc a répondu <b>anormalement</b> (autre code, corps vide) :
+ *       {@link ParcReponseAnormale} ;</li>
+ *   <li>le parc <b>n'a pas répondu</b> (arrêté, injoignable, trop lent) :
+ *       {@link ParcInjoignable}.</li>
  * </ul>
+ * <p>Les deux dernières sont des {@link ParcIndisponible} : pour l'appelant, c'est
+ * toujours un 503. La distinction ne sert qu'à l'observabilité.</p>
  */
 @Component
 public class ClientParcHttp implements ParcDistant {
@@ -98,13 +103,13 @@ public class ClientParcHttp implements ParcDistant {
 
     private static <T> T exiger(T corps) {
         if (corps == null) {
-            throw new ParcIndisponible("le service du parc a répondu un corps vide");
+            throw new ParcReponseAnormale("le service du parc a répondu un corps vide");
         }
         return corps;
     }
 
-    private ParcIndisponible injoignable(ResourceAccessException cause) {
-        return new ParcIndisponible("service du parc injoignable : " + urlParc, cause);
+    private ParcInjoignable injoignable(ResourceAccessException cause) {
+        return new ParcInjoignable("service du parc injoignable : " + urlParc, cause);
     }
 
     /** Traduit la réponse d'erreur du parc en faute du métier. */
@@ -119,7 +124,7 @@ public class ClientParcHttp implements ParcDistant {
         if (e.getStatusCode().isSameCodeAs(HttpStatus.SERVICE_UNAVAILABLE)) {
             return new ParcIndisponible(detail);
         }
-        return new ParcIndisponible(
+        return new ParcReponseAnormale(
                 "le service du parc a répondu " + e.getStatusCode().value() + " : " + detail);
     }
 
