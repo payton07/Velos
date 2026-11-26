@@ -9,7 +9,8 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
 import { of, throwError } from 'rxjs';
 
-import { ParcApi } from './parc-api';
+import { Champs, Journal } from '../core/observability/journal';
+import { MOT_DE_PASSE, ABONNE, ParcApi } from './parc-api';
 import { ParcStore } from './parc-store';
 import { Location, Station } from './parc-models';
 
@@ -193,5 +194,120 @@ describe('ParcStore', () => {
     await store.voirRapport('L-0001');
 
     expect(store.enCours()).toBe(false);
+  });
+});
+
+/**
+ * Les journaux des gestes (étape A2, grille A1, ligne 8).
+ * Le journal est remplacé par un double qui retient chaque événement.
+ */
+describe('ParcStore, journal des gestes', () => {
+  type Evenement = { niveau: 'info' | 'warn'; nom: string; champs: Champs };
+
+  function configurerAvecJournal(api: Partial<ParcApi>) {
+    const evenements: Evenement[] = [];
+    const journal: Journal = {
+      info: (nom: string, champs: Champs = {}) => evenements.push({ niveau: 'info', nom, champs }),
+      warn: (nom: string, champs: Champs = {}) => evenements.push({ niveau: 'warn', nom, champs }),
+    };
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: ParcApi, useValue: api },
+        { provide: Journal, useValue: journal },
+      ],
+    });
+    return { store: TestBed.inject(ParcStore), evenements };
+  }
+
+  it('un geste reussi produit un seul geste.termine en info', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      stations: () => of(STATIONS),
+      locations: () => of([EN_COURS]),
+      ouvrir: () => of(EN_COURS),
+    });
+
+    await store.louer('ST-COMEDIE');
+
+    expect(evenements).toHaveLength(1);
+    expect(evenements[0].niveau).toBe('info');
+    expect(evenements[0].nom).toBe('geste.termine');
+    expect(evenements[0].champs['geste.nom']).toBe('louer');
+    expect(typeof evenements[0].champs['geste.duree_ms']).toBe('number');
+  });
+
+  it('chaque geste porte son nom', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      stations: () => of(STATIONS),
+      locations: () => of([CLOTUREE]),
+      restituer: () => of(CLOTUREE),
+      rapport: () =>
+        of({ reference: 'L-0001', codeDepart: 'ST-COMEDIE', indiceRotation: 100, locationsDepuis: 1 }),
+    });
+
+    await store.rafraichir();
+    await store.rendre('L-0001', 'ST-ARCEAUX');
+    await store.voirRapport('L-0001');
+
+    expect(evenements.map((e) => e.champs['geste.nom'])).toEqual([
+      'rafraichir',
+      'rendre',
+      'voir_rapport',
+    ]);
+  });
+
+  it('un refus produit un seul geste.echec en warn, avec categorie et statut', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      ouvrir: () =>
+        throwError(
+          () =>
+            new HttpErrorResponse({
+              status: 409,
+              error: { detail: 'aucun vélo disponible à la station ST-GARE' },
+            }),
+        ),
+    });
+
+    await store.louer('ST-GARE');
+
+    expect(evenements).toEqual([
+      {
+        niveau: 'warn',
+        nom: 'geste.echec',
+        champs: { 'geste.nom': 'louer', 'echec.categorie': 'refus-du-service', 'echec.statut': 409 },
+      },
+    ]);
+  });
+
+  it('un service injoignable omet le statut, qui n existe pas', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      stations: () => throwError(() => new HttpErrorResponse({ status: 0 })),
+    });
+
+    await store.rafraichir();
+
+    expect(evenements[0].champs).toEqual({
+      'geste.nom': 'rafraichir',
+      'echec.categorie': 'injoignable',
+    });
+  });
+
+  it('aucun evenement ne contient le mot de passe, l adresse ni le message d erreur', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      ouvrir: () =>
+        throwError(
+          () =>
+            new HttpErrorResponse({
+              status: 401,
+              error: { detail: 'abonné ou mot de passe incorrect' },
+            }),
+        ),
+    });
+
+    await store.louer('ST-COMEDIE');
+
+    const tout = JSON.stringify(evenements);
+    expect(tout).not.toContain(MOT_DE_PASSE);
+    expect(tout).not.toContain(ABONNE);
+    expect(tout).not.toContain('incorrect');
   });
 });
