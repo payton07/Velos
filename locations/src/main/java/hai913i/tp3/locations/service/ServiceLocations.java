@@ -48,9 +48,26 @@ public class ServiceLocations {
 
     /**
      * Ce qu'on sait d'une faute connue : son motif, le service qui en est la cause,
-     * et s'il s'agit d'une panne (ERROR) ou d'un refus normal (WARN).
+     * s'il s'agit d'une panne (ERROR) ou d'un refus normal (WARN), et ce que la faute
+     * nous apprend de la station demandée.
      */
-    private record Motif(String code, String serviceEnCause, boolean panne) {
+    private record Motif(String code, String serviceEnCause, boolean panne, Station station) {
+    }
+
+    /**
+     * Ce qu'on sait de la station au moment de l'échec (étape A3).
+     *
+     * <p>Le code vient de l'utilisateur. On ne l'écrit que si le parc l'a reconnu :
+     * {@code location.station} ne prend ainsi que les six codes du parc ou
+     * « inconnue », et aucun texte saisi ne peut sortir par ce champ.</p>
+     */
+    private enum Station {
+        /** Le parc a trouvé la station, puis a refusé le mouvement : on écrit le code. */
+        RECONNUE,
+        /** Le parc ne connaît pas ce code : on écrit « inconnue ». */
+        INCONNUE,
+        /** Personne n'a encore vérifié la station : on n'écrit pas le champ. */
+        NON_VERIFIEE
     }
 
     private final LocationDepot depot;
@@ -185,8 +202,12 @@ public class ServiceLocations {
                 .addKeyValue("location.operation", operation)
                 .addKeyValue("location.etape", etape)
                 .addKeyValue("location.motif", motif.code())
-                .addKeyValue("location.service_en_cause", motif.serviceEnCause())
-                .addKeyValue("location.station", station);
+                .addKeyValue("location.service_en_cause", motif.serviceEnCause());
+        if (motif.station() == Station.RECONNUE) {
+            evenement = evenement.addKeyValue("location.station", station);
+        } else if (motif.station() == Station.INCONNUE) {
+            evenement = evenement.addKeyValue("location.station", "inconnue");
+        }
         //  Pour une panne, l'exception est passée en dernier (setCause) : la pile est
         //  imprimée. Pour un refus, elle n'apprendrait rien.
         if (motif.panne()) {
@@ -202,28 +223,29 @@ public class ServiceLocations {
      */
     private static Motif motifDe(RuntimeException faute) {
         if (faute instanceof AbonneRefuse) {
-            return new Motif("abonne_refuse", "locations", false);
+            return new Motif("abonne_refuse", "locations", false, Station.NON_VERIFIEE);
         }
         if (faute instanceof LocationIntrouvable) {
-            return new Motif("location_introuvable", "locations", false);
+            return new Motif("location_introuvable", "locations", false, Station.NON_VERIFIEE);
         }
         if (faute instanceof LocationDejaCloturee) {
-            return new Motif("deja_cloturee", "locations", false);
+            return new Motif("deja_cloturee", "locations", false, Station.NON_VERIFIEE);
         }
         if (faute instanceof StationInconnue) {
-            return new Motif("station_inconnue", "parc", false);
+            return new Motif("station_inconnue", "parc", false, Station.INCONNUE);
         }
         if (faute instanceof MouvementRefuse) {
-            return new Motif("mouvement_refuse", "parc", false);
+            return new Motif("mouvement_refuse", "parc", false, Station.RECONNUE);
         }
         if (faute instanceof ParcInjoignable) {
-            return new Motif("parc_injoignable", "parc", true);
+            return new Motif("parc_injoignable", "parc", true, Station.NON_VERIFIEE);
         }
         if (faute instanceof ParcReponseAnormale) {
-            return new Motif("parc_reponse_anormale", "parc", true);
+            return new Motif("parc_reponse_anormale", "parc", true, Station.NON_VERIFIEE);
         }
         if (faute instanceof ParcIndisponible) {
-            return new Motif("parc_indisponible", "parc", false);
+            //  503 du parc : la station existe, mais elle est hors service.
+            return new Motif("parc_indisponible", "parc", false, Station.RECONNUE);
         }
         return null;
     }

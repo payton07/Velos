@@ -35,10 +35,14 @@ class ClientParcHttpTest {
 
     /** Démarre un faux parc qui répond toujours le même statut et le même corps. */
     private ClientParcHttp parcQuiRepond(int statut, String corps) throws IOException {
+        return parcQuiRepond(statut, "application/json", corps);
+    }
+
+    private ClientParcHttp parcQuiRepond(int statut, String type, String corps) throws IOException {
         serveur = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         serveur.createContext("/", echange -> {
             byte[] octets = corps.getBytes(StandardCharsets.UTF_8);
-            echange.getResponseHeaders().add("Content-Type", "application/json");
+            echange.getResponseHeaders().add("Content-Type", type);
             echange.sendResponseHeaders(statut, octets.length == 0 ? -1 : octets.length);
             if (octets.length > 0) {
                 try (OutputStream sortie = echange.getResponseBody()) {
@@ -70,6 +74,18 @@ class ClientParcHttpTest {
                 .isInstanceOf(ParcInjoignable.class)
                 .isInstanceOf(ParcIndisponible.class)
                 .hasCauseInstanceOf(org.springframework.web.client.ResourceAccessException.class);
+    }
+
+    @Test
+    void une_page_html_d_erreur_leve_parc_reponse_anormale_et_non_une_erreur_500()
+            throws IOException {
+        //  Étape A3 : un corps qui n'est pas un ProblemDetail faisait échouer la
+        //  lecture du détail, d'où un 500 et une pile en ERROR au lieu d'un 503.
+        ClientParcHttp parc = parcQuiRepond(400, "text/html", "<html><body>400</body></html>");
+
+        assertThatThrownBy(() -> parc.retirer("ST-COMEDIE"))
+                .isInstanceOf(ParcReponseAnormale.class)
+                .hasMessageContaining("400");
     }
 
     @Test

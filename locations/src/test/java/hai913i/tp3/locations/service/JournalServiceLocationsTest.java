@@ -192,8 +192,9 @@ class JournalServiceLocationsTest {
                 "location.operation", "ouverture",
                 "location.etape", "abonne",
                 "location.motif", "abonne_refuse",
-                "location.service_en_cause", "locations",
-                "location.station", "ST-COMEDIE"));
+                "location.service_en_cause", "locations"));
+        //  Étape A3 : personne n'a encore vérifié la station, on ne l'écrit pas.
+        assertThat(champs(e)).doesNotContainKey("location.station");
         assertThat(e.getThrowableProxy()).isNull();
     }
 
@@ -210,7 +211,9 @@ class JournalServiceLocationsTest {
         assertThat(e.getLevel()).isEqualTo(Level.WARN);
         assertThat(champs(e)).containsEntry("location.etape", "retrait_parc")
                 .containsEntry("location.motif", "mouvement_refuse")
-                .containsEntry("location.service_en_cause", "parc");
+                .containsEntry("location.service_en_cause", "parc")
+                //  Le parc a trouvé la station avant de refuser : on écrit son code.
+                .containsEntry("location.station", "ST-GARE");
     }
 
     @Test
@@ -224,7 +227,8 @@ class JournalServiceLocationsTest {
 
         ILoggingEvent e = seulEvenement();
         assertThat(e.getLevel()).isEqualTo(Level.WARN);
-        assertThat(champs(e)).containsEntry("location.motif", "parc_indisponible");
+        assertThat(champs(e)).containsEntry("location.motif", "parc_indisponible")
+                .containsEntry("location.station", "ST-PEYROU");
     }
 
     @Test
@@ -236,7 +240,8 @@ class JournalServiceLocationsTest {
         assertThatThrownBy(() -> service.ouvrir("ST-AILLEURS", COURRIEL, MOT_DE_PASSE))
                 .isInstanceOf(StationInconnue.class);
 
-        assertThat(champs(seulEvenement())).containsEntry("location.motif", "station_inconnue");
+        assertThat(champs(seulEvenement())).containsEntry("location.motif", "station_inconnue")
+                .containsEntry("location.station", "inconnue");
     }
 
     @Test
@@ -252,7 +257,8 @@ class JournalServiceLocationsTest {
         ILoggingEvent e = seulEvenement();
         assertThat(e.getLevel()).isEqualTo(Level.ERROR);
         assertThat(champs(e)).containsEntry("location.motif", "parc_injoignable")
-                .containsEntry("location.service_en_cause", "parc");
+                .containsEntry("location.service_en_cause", "parc")
+                .doesNotContainKey("location.station");
         assertThat(e.getThrowableProxy()).isNotNull();
         assertThat(e.getThrowableProxy().getClassName()).isEqualTo(ParcInjoignable.class.getName());
     }
@@ -294,7 +300,8 @@ class JournalServiceLocationsTest {
         assertThatThrownBy(() -> service.restituer("L-9999", "ST-ARCEAUX"))
                 .isInstanceOf(LocationIntrouvable.class);
 
-        assertThat(champs(seulEvenement())).containsEntry("location.motif", "location_introuvable");
+        assertThat(champs(seulEvenement())).containsEntry("location.motif", "location_introuvable")
+                .doesNotContainKey("location.station");
     }
 
     @Test
@@ -322,6 +329,26 @@ class JournalServiceLocationsTest {
                 .isInstanceOf(IllegalStateException.class);
 
         assertThat(capture.list).isEmpty();
+    }
+
+    @Test
+    void un_code_de_station_saisi_n_est_jamais_recopie_dans_le_journal() {
+        //  Étape A3 : un code bien formé mais inventé (ici, un mot de passe en
+        //  majuscules) ne sort ni à l'étape abonne, ni quand le parc ne le connaît pas.
+        String saisi = "ST-ZXVOLETANDEM";
+        assertThatThrownBy(() -> service.ouvrir(saisi, COURRIEL, "faux"))
+                .isInstanceOf(AbonneRefuse.class);
+        parc.retrait = () -> {
+            throw new StationInconnue(saisi);
+        };
+        assertThatThrownBy(() -> service.ouvrir(saisi, COURRIEL, MOT_DE_PASSE))
+                .isInstanceOf(StationInconnue.class);
+
+        assertThat(capture.list).hasSize(2);
+        assertThat(champs(capture.list.get(0))).doesNotContainKey("location.station");
+        assertThat(champs(capture.list.get(1))).containsEntry("location.station", "inconnue");
+        assertThat(capture.list).allSatisfy(e -> assertThat(champs(e).values().toString())
+                .doesNotContain("ZXVOLETANDEM"));
     }
 
     @Test

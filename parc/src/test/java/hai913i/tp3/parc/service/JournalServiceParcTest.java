@@ -28,6 +28,9 @@ import ch.qos.logback.core.read.ListAppender;
  * <p>Sur les données de départ : chaque refus de retrait ou de dépôt produit un
  * seul {@code parc.mouvement_refuse} en WARN, avec son motif ; un mouvement réussi
  * et une simple lecture n'écrivent rien.</p>
+ *
+ * <p>Étape A3 : {@code parc.station} ne recopie jamais le code reçu. C'est un code lu
+ * en base, ou « inconnue ».</p>
  */
 @SpringBootTest
 @TestPropertySource(properties = "parc.consolidation-ms=0")
@@ -81,14 +84,28 @@ class JournalServiceParcTest {
     @Test
     void un_retrait_a_une_station_inconnue_est_refuse() {
         assertThatThrownBy(() -> service.retirer("ST-AILLEURS")).isInstanceOf(StationIntrouvable.class);
-        unSeulRefus("ST-AILLEURS", "retrait", "station_introuvable");
+        unSeulRefus("inconnue", "retrait", "station_introuvable");
     }
 
     @Test
     void un_depot_a_une_station_inconnue_est_refuse() {
         assertThatThrownBy(() -> service.deposer("ST-AILLEURS", "V-0006"))
                 .isInstanceOf(StationIntrouvable.class);
-        unSeulRefus("ST-AILLEURS", "depot", "station_introuvable");
+        unSeulRefus("inconnue", "depot", "station_introuvable");
+    }
+
+    @Test
+    void un_code_saisi_n_est_jamais_recopie_dans_le_journal() {
+        //  Le code arrive de l'utilisateur, relayé par le service des locations.
+        String saisi = "Zx9!Vole-Tandem camille.rey@etu.umontpellier.fr";
+        assertThatThrownBy(() -> service.retirer(saisi)).isInstanceOf(StationIntrouvable.class);
+        assertThatThrownBy(() -> service.deposer("ST-ZXVOLETANDEM", "V-0006"))
+                .isInstanceOf(StationIntrouvable.class);
+
+        assertThat(capture.list).hasSize(2)
+                .allSatisfy(e -> assertThat(champs(e)).containsEntry("parc.station", "inconnue"))
+                .allSatisfy(e -> assertThat(champs(e).values().toString())
+                        .doesNotContain("Zx9", "camille", "ZXVOLETANDEM"));
     }
 
     @Test

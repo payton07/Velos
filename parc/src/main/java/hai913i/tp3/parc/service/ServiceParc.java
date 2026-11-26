@@ -30,6 +30,15 @@ public class ServiceParc {
 
     private static final Logger JOURNAL = LoggerFactory.getLogger(ServiceParc.class);
 
+    /**
+     * Ce qu'on journalise à la place d'un code qu'aucune station ne porte.
+     *
+     * <p>Le code reçu vient de l'utilisateur (relayé par le service des locations) :
+     * on n'écrit donc que des codes lus en base, ce qui borne {@code parc.station} à
+     * six valeurs plus celle-ci, et ne laisse sortir aucun texte saisi.</p>
+     */
+    static final String STATION_INCONNUE = "inconnue";
+
     private final ParcDepot depot;
     private final int consolidationMs;
 
@@ -60,12 +69,13 @@ public class ServiceParc {
      */
     public Velo retirer(String code) {
         Station station = depot.parCode(code).orElseThrow(() -> refus(
-                code, "retrait", "station_introuvable", new StationIntrouvable(code)));
+                STATION_INCONNUE, "retrait", "station_introuvable", new StationIntrouvable(code)));
         if (station.horsService()) {
-            throw refus(code, "retrait", "station_hors_service", new StationIndisponible(code));
+            throw refus(station.code(), "retrait", "station_hors_service",
+                        new StationIndisponible(code));
         }
         Velo velo = depot.premierDisponible(code)
-                .orElseThrow(() -> refus(code, "retrait", "aucun_velo", new MouvementImpossible(
+                .orElseThrow(() -> refus(station.code(), "retrait", "aucun_velo", new MouvementImpossible(
                         "aucun vélo disponible à la station " + code)));
         depot.retirer(velo.identifiant());
         return new Velo(velo.identifiant(), null, EtatVelo.EN_COURSE);
@@ -82,19 +92,20 @@ public class ServiceParc {
      */
     public Velo deposer(String code, String identifiant) {
         Station station = depot.parCode(code).orElseThrow(() -> refus(
-                code, "depot", "station_introuvable", new StationIntrouvable(code)));
+                STATION_INCONNUE, "depot", "station_introuvable", new StationIntrouvable(code)));
         if (station.horsService()) {
-            throw refus(code, "depot", "station_hors_service", new StationIndisponible(code));
+            throw refus(station.code(), "depot", "station_hors_service",
+                        new StationIndisponible(code));
         }
         Velo velo = depot.velo(identifiant)
-                .orElseThrow(() -> refus(code, "depot", "velo_inconnu",
+                .orElseThrow(() -> refus(station.code(), "depot", "velo_inconnu",
                         new MouvementImpossible("vélo inconnu : " + identifiant)));
         if (velo.etat() != EtatVelo.EN_COURSE) {
-            throw refus(code, "depot", "velo_pas_en_course", new MouvementImpossible(
+            throw refus(station.code(), "depot", "velo_pas_en_course", new MouvementImpossible(
                     "le vélo " + identifiant + " n'est pas en course"));
         }
         if (depot.presents(code) >= station.capacite()) {
-            throw refus(code, "depot", "bornes_pleines", new MouvementImpossible(
+            throw refus(station.code(), "depot", "bornes_pleines", new MouvementImpossible(
                     "toutes les bornes de " + code + " sont occupées"));
         }
         depot.deposer(identifiant, code);
@@ -134,12 +145,13 @@ public class ServiceParc {
      * Journalise un refus du parc, puis rend la faute pour qu'on la lève.
      *
      * <p>On n'écrit que des codes : le message de la faute peut contenir un
-     * identifiant de vélo, qu'aucune question ne demande.</p>
+     * identifiant de vélo, qu'aucune question ne demande. La station est un code
+     * lu en base, ou {@link #STATION_INCONNUE}.</p>
      */
-    private static <E extends RuntimeException> E refus(String code, String operation,
+    private static <E extends RuntimeException> E refus(String station, String operation,
                                                         String motif, E faute) {
         JOURNAL.atWarn().setMessage("parc.mouvement_refuse")
-                .addKeyValue("parc.station", code)
+                .addKeyValue("parc.station", station)
                 .addKeyValue("parc.operation", operation)
                 .addKeyValue("parc.motif", motif)
                 .log();
