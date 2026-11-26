@@ -1,0 +1,279 @@
+/**
+ * Tests du contrôle des traces (point de contrôle B1), sur des réponses de
+ * l'API v3 de Jaeger écrites à la main au format OTLP JSON : ni Jaeger ni les
+ * services n'ont besoin de tourner.
+ */
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  OPERATION_RESTITUTION,
+  SPANS_MINIMUM,
+  TRACERS_ATTENDUS,
+  aplatir,
+  controler,
+  dedoublonner,
+  inventaire,
+  parTrace,
+  raccourcir,
+  resumerTraces,
+  traceRestitution,
+} from '../controler-traces.mjs';
+
+/** Instant de référence, en nanosecondes (chaîne, comme dans OTLP JSON). */
+const T0 = 1_790_000_000_000_000_000n;
+const nano = (ms) => String(T0 + BigInt(ms) * 1_000_000n);
+
+/**
+ * Un span OTLP. `debut` et `duree` en millisecondes depuis T0 ; les autres
+ * champs sont repris tels quels (genre et statut en nombre ou en chaîne).
+ */
+function span({ trace, id, parent, nom, genre = 1, statut, debut = 0, duree = 1, attributs = {} }) {
+  return {
+    traceId: trace,
+    spanId: id,
+    ...(parent ? { parentSpanId: parent } : {}),
+    name: nom,
+    kind: genre,
+    startTimeUnixNano: nano(debut),
+    endTimeUnixNano: nano(debut + duree),
+    ...(statut === undefined ? {} : { status: { code: statut } }),
+    attributes: Object.entries(attributs).map(([key, v]) => ({
+      key,
+      value: typeof v === 'number' ? { intValue: String(v) } : { stringValue: v },
+    })),
+  };
+}
+
+/**
+ * Une réponse de Jaeger : `groupes` est une liste de { service, tracer, spans }.
+ * Les groupes d'un même service partagent une seule ressource.
+ */
+function lot(groupes) {
+  const parService = new Map();
+  for (const g of groupes) {
+    if (!parService.has(g.service)) parService.set(g.service, []);
+    parService.get(g.service).push({ scope: { name: g.tracer }, spans: g.spans });
+  }
+  return {
+    result: {
+      resourceSpans: [...parService].map(([service, scopeSpans]) => ({
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: service } }] },
+        scopeSpans,
+      })),
+    },
+  };
+}
+
+const [TOMCAT, HTTP_CLIENT, SPRING_DATA, HIBERNATE, JDBC] = TRACERS_ATTENDUS;
+
+/**
+ * Une trace de restitution conforme : 2 services, 5 tracers, `total` spans
+ * (au moins 7). Avec `sansJdbc`, les spans jdbc deviennent des spans hibernate.
+ * Avec `parentNavigateur`, le span SERVER de locations a un parent hors de la trace.
+ */
+function restitution(trace, { total = 30, debut = 0, sansJdbc = false, parentNavigateur = false, sansParc = false } = {}) {
+  let n = 0;
+  const id = () => `${trace}-${(n += 1)}`;
+  const racine = id();
+  const groupes = [];
+  const ajouter = (service, tracer, s) => {
+    let g = groupes.find((x) => x.service === service && x.tracer === tracer);
+    if (!g) groupes.push((g = { service, tracer, spans: [] }));
+    g.spans.push(s);
+  };
+  ajouter('locations', TOMCAT, span({
+    trace, id: racine, parent: parentNavigateur ? 'navigateur-1' : undefined,
+    nom: OPERATION_RESTITUTION, genre: 2, debut, duree: 500,
+    attributs: { 'http.response.status_code': 200 },
+  }));
+  const client = id();
+  ajouter('locations', HTTP_CLIENT, span({ trace, id: client, parent: racine, nom: 'POST', genre: 3, debut: debut + 10 }));
+  const serviceParc = sansParc ? 'locations' : 'parc';
+  ajouter(serviceParc, TOMCAT, span({ trace, id: id(), parent: client, nom: 'POST /stations/{code}/retours', genre: 2, debut: debut + 11 }));
+  ajouter('locations', SPRING_DATA, span({ trace, id: id(), parent: racine, nom: 'LocationRepository.findByReference', debut: debut + 1 }));
+  ajouter('locations', HIBERNATE, span({ trace, id: id(), parent: racine, nom: 'SELECT hai913i.tp3.locations.domaine.Location', debut: debut + 2 }));
+  //  Le reste en spans JDBC (ou Hibernate) jusqu'au total voulu.
+  while (n < total) {
+    ajouter(n % 2 ? 'locations' : serviceParc, sansJdbc ? HIBERNATE : JDBC,
+      span({ trace, id: id(), parent: racine, nom: 'SELECT velos', genre: 3, debut: debut + 3 + n }));
+  }
+  return groupes;
+}
+
+/** Bruit de démarrage : un span JDBC seul, sans span SERVER. */
+const BRUIT = { service: 'parc', tracer: JDBC, spans: [span({ trace: 'bruit', id: 'b1', nom: 'CREATE table', genre: 3, debut: -1000 })] };
+
+const SERVICES = ['jaeger-all-in-one', 'locations', 'parc'];
+const echecs = (r) => r.filter((x) => !x.ok).map((x) => x.libelle);
+
+//  aplatir
+
+test('aplatir : une réponse seule ou une liste de réponses', () => {
+  const r = lot(restitution('t1', { total: 10 }));
+  assert.equal(aplatir(r).length, 10);
+  assert.equal(aplatir([r, lot([BRUIT])]).length, 11);
+  assert.deepEqual(aplatir({}), []);
+});
+
+test('aplatir : genre et statut en nombre', () => {
+  const r = lot([{ service: 'locations', tracer: TOMCAT, spans: [
+    span({ trace: 't', id: 'a', nom: 'serveur', genre: 2, statut: 2 }),
+    span({ trace: 't', id: 'b', nom: 'client', genre: 3, statut: 1 }),
+  ] }]);
+  const [a, b] = aplatir(r);
+  assert.equal(a.genre, 'SERVER');
+  assert.equal(a.statut, 'ERROR');
+  assert.equal(b.genre, 'CLIENT');
+  assert.equal(b.statut, 'OK');
+});
+
+test('aplatir : genre et statut en chaîne SPAN_KIND_ et STATUS_CODE_', () => {
+  const r = lot([{ service: 'locations', tracer: TOMCAT, spans: [
+    span({ trace: 't', id: 'a', nom: 'serveur', genre: 'SPAN_KIND_SERVER', statut: 'STATUS_CODE_ERROR' }),
+    span({ trace: 't', id: 'b', nom: 'client', genre: 'SPAN_KIND_CLIENT', statut: 'STATUS_CODE_UNSET' }),
+  ] }]);
+  const [a, b] = aplatir(r);
+  assert.deepEqual([a.genre, a.statut, b.genre, b.statut], ['SERVER', 'ERROR', 'CLIENT', 'UNSET']);
+});
+
+test('aplatir : statut absent donne UNSET, parent absent donne null', () => {
+  const [s] = aplatir(lot([{ service: 'parc', tracer: JDBC, spans: [span({ trace: 't', id: 'a', nom: 'x' })] }]));
+  assert.equal(s.statut, 'UNSET');
+  assert.equal(s.parentSpanId, null);
+  assert.equal(s.genre, 'INTERNAL');
+});
+
+test('aplatir : service, tracer, durée et attributs rattachés à chaque span', () => {
+  const spans = aplatir(lot(restitution('t1', { total: 10 })));
+  const serveur = spans.find((s) => s.nom === OPERATION_RESTITUTION);
+  assert.equal(serveur.service, 'locations');
+  assert.equal(serveur.tracer, TOMCAT);
+  assert.equal(serveur.fin - serveur.debut, 500);
+  assert.equal(serveur.attributs['http.response.status_code'], '200');
+  const cote = spans.find((s) => s.nom === 'POST /stations/{code}/retours');
+  assert.equal(cote.service, 'parc');
+  assert.equal(cote.tracer, TOMCAT);
+  assert.equal(spans.find((s) => s.nom === 'POST').tracer, HTTP_CLIENT);
+});
+
+//  dedoublonner et parTrace
+
+test('dedoublonner : un span reçu pour les deux services est compté une fois', () => {
+  const r = lot(restitution('t1', { total: 30 }));
+  //  Jaeger rend la même trace qu'on l'interroge pour locations ou pour parc.
+  const spans = dedoublonner(aplatir([r, r]));
+  assert.equal(spans.length, 30);
+  assert.equal(parTrace(spans).get('t1').length, 30);
+});
+
+test('dedoublonner : deux spans de même spanId dans deux traces différentes restent distincts', () => {
+  const a = span({ trace: 'ta', id: 'x', nom: 'a' });
+  const b = span({ trace: 'tb', id: 'x', nom: 'b' });
+  assert.equal(dedoublonner(aplatir(lot([{ service: 'parc', tracer: JDBC, spans: [a, b] }]))).length, 2);
+});
+
+//  traceRestitution
+
+test("traceRestitution : trouve la trace même si le span SERVER n'est pas la racine", () => {
+  const spans = aplatir(lot(restitution('t1', { parentNavigateur: true })));
+  const trace = traceRestitution(spans);
+  assert.equal(trace.length, 30);
+  assert.equal(trace.find((s) => s.nom === OPERATION_RESTITUTION).parentSpanId, 'navigateur-1');
+});
+
+test("traceRestitution : prend la plus récente quand il y en a deux", () => {
+  const spans = aplatir([
+    lot(restitution('recente', { debut: 60_000, total: 26 })),
+    lot(restitution('ancienne', { debut: 0, total: 30 })),
+  ]);
+  const trace = traceRestitution(spans);
+  assert.equal(trace[0].traceId, 'recente');
+  assert.ok(trace.every((s) => s.traceId === 'recente'));
+  //  L'ordre des réponses ne change rien.
+  const inverse = aplatir([lot(restitution('ancienne', { debut: 0 })), lot(restitution('recente', { debut: 60_000 }))]);
+  assert.equal(traceRestitution(inverse)[0].traceId, 'recente');
+});
+
+test("traceRestitution : rend une liste vide s'il n'y a pas de restitution", () => {
+  assert.deepEqual(traceRestitution(aplatir(lot([BRUIT]))), []);
+  assert.deepEqual(traceRestitution([]), []);
+});
+
+test('traceRestitution : un span CLIENT du même nom ne suffit pas', () => {
+  const s = span({ trace: 'c', id: 'c1', nom: OPERATION_RESTITUTION, genre: 3 });
+  assert.deepEqual(traceRestitution(aplatir(lot([{ service: 'locations', tracer: HTTP_CLIENT, spans: [s] }]))), []);
+});
+
+//  controler
+
+test('controler : une restitution conforme passe tous les contrôles', () => {
+  const spans = dedoublonner(aplatir([lot([...restitution('t1'), BRUIT]), lot(restitution('t1'))]));
+  const r = controler({ services: SERVICES, spans });
+  assert.deepEqual(echecs(r), []);
+  //  2 services, trace, seuil, deux services traversés, 5 tracers.
+  assert.equal(r.length, 2 + 3 + TRACERS_ATTENDUS.length);
+});
+
+test('controler : un tracer jdbc manquant est nommé dans les échecs', () => {
+  const spans = aplatir(lot(restitution('t1', { sansJdbc: true })));
+  assert.deepEqual(echecs(controler({ services: SERVICES, spans })), ['restitution : tracer io.opentelemetry.jdbc']);
+});
+
+test(`controler : ${SPANS_MINIMUM - 1} spans font échouer le seuil, ${SPANS_MINIMUM} le passent`, () => {
+  const juste = aplatir(lot(restitution('t1', { total: SPANS_MINIMUM })));
+  assert.deepEqual(echecs(controler({ services: SERVICES, spans: juste })), []);
+  const court = aplatir(lot(restitution('t1', { total: SPANS_MINIMUM - 1 })));
+  const r = controler({ services: SERVICES, spans: court });
+  assert.deepEqual(echecs(r), [`restitution : au moins ${SPANS_MINIMUM} spans`]);
+  assert.equal(r.find((x) => !x.ok).obtenu, SPANS_MINIMUM - 1);
+});
+
+test('controler : le service parc absent de Jaeger et de la trace fait échouer', () => {
+  const spans = aplatir(lot(restitution('t1', { sansParc: true })));
+  const r = echecs(controler({ services: ['locations'], spans }));
+  assert.ok(r.includes('Jaeger connaît le service « parc »'));
+  assert.ok(r.includes('restitution : deux services traversés'));
+});
+
+test('controler : aucune trace de restitution donne des échecs, sans exception', () => {
+  const r = controler({ services: [], spans: aplatir(lot([BRUIT])) });
+  const e = echecs(r);
+  assert.ok(e.includes('une trace de restitution existe'));
+  assert.ok(e.includes(`restitution : au moins ${SPANS_MINIMUM} spans`));
+  assert.equal(r.find((x) => x.libelle === 'une trace de restitution existe').obtenu, 'aucune');
+  assert.equal(e.length, r.length);
+});
+
+//  inventaire, resumerTraces et raccourcir
+
+test('raccourcir : les noms de classes qualifiés perdent leur paquet', () => {
+  assert.equal(raccourcir('SELECT hai913i.tp3.parc.domaine.Velo'), 'SELECT Velo');
+  assert.equal(raccourcir('POST /locations/{reference}/restitution'), 'POST /locations/{reference}/restitution');
+});
+
+test("resumerTraces : le bruit de démarrage est compté à part, hors des traces de requêtes", () => {
+  const spans = dedoublonner(aplatir([lot([...restitution('t1', { debut: 100 }), BRUIT]), lot(restitution('t2', { debut: 0, total: 8 }))]));
+  const { scenarios, bruit } = resumerTraces(spans);
+  assert.equal(bruit, 1);
+  assert.deepEqual(scenarios.map((s) => s.traceId), ['t2', 't1']);
+  assert.ok(!scenarios.some((s) => s.traceId === 'bruit'));
+  const t1 = scenarios[1];
+  assert.equal(t1.operation, `locations ${OPERATION_RESTITUTION}`);
+  assert.equal(t1.spans, 30);
+  assert.equal(t1.services, 2);
+  assert.equal(t1.erreurs, 0);
+  assert.equal(t1.code, '200');
+});
+
+test("inventaire : une ligne par service, tracer et genre, opérations raccourcies et triées", () => {
+  const spans = aplatir(lot([...restitution('t1'), BRUIT]));
+  const lignes = inventaire(spans);
+  const cles = lignes.map((l) => `${l.service}|${l.tracer}|${l.genre}`);
+  assert.deepEqual(cles, [...cles].sort((a, b) => a.localeCompare(b)));
+  assert.equal(new Set(cles).size, cles.length);
+  const hib = lignes.find((l) => l.tracer === HIBERNATE);
+  assert.deepEqual(hib.operations, ['SELECT Location']);
+  const jdbcParc = lignes.find((l) => l.service === 'parc' && l.tracer === JDBC);
+  assert.deepEqual(jdbcParc.operations, ['CREATE table', 'SELECT velos']);
+});
