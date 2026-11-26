@@ -9,13 +9,22 @@
  *
  * <p>Les composants ne font qu'afficher ce qu'elle expose et appeler ses
  * méthodes ; aucun composant n'appelle {@link ParcApi} directement.</p>
+ *
+ * <p>Journalisation (grille A1, ligne 8) : chaque geste se termine par
+ * un seul événement, <code>geste.termine</code> (INFO) ou <code>geste.echec</code>
+ * (WARN). On n'y met jamais la demande envoyée, ni le corps ou le message de
+ * l'erreur : seulement le nom du geste et des catégories.</p>
  */
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { firstValueFrom, Observable } from 'rxjs';
 
+import { Journal } from '../core/observability/journal';
 import { Echec, echecDepuis } from './parc-errors';
 import { ParcApi } from './parc-api';
 import { Location, Rapport, Station } from './parc-models';
+
+/** Les quatre gestes de l'utilisateur, tels qu'ils sont nommés dans la télémétrie. */
+export type NomGeste = 'rafraichir' | 'louer' | 'rendre' | 'voir_rapport';
 
 export type Resultat =
   | { readonly etat: 'vide' }
@@ -25,6 +34,7 @@ export type Resultat =
 @Injectable({ providedIn: 'root' })
 export class ParcStore {
   private readonly api = inject(ParcApi);
+  private readonly journal = inject(Journal);
 
   private readonly _stations = signal<readonly Station[]>([]);
   private readonly _locations = signal<readonly Location[]>([]);
@@ -46,7 +56,7 @@ export class ParcStore {
 
   /** Charge les stations, puis les locations (l'état initial de la page). */
   rafraichir(): Promise<void> {
-    return this.geste(async () => {
+    return this.geste('rafraichir', async () => {
       const stations = await this.appeler(this.api.stations());
       const locations = await this.appeler(this.api.locations());
       this._stations.set(stations);
@@ -57,7 +67,7 @@ export class ParcStore {
   }
 
   louer(codeStation: string): Promise<void> {
-    return this.geste(async () => {
+    return this.geste('louer', async () => {
       const location = await this.appeler(this.api.ouvrir(codeStation));
       await this.recharger();
       return `location ${location.reference} ouverte : vélo ${location.identifiantVelo}`;
@@ -65,7 +75,7 @@ export class ParcStore {
   }
 
   rendre(reference: string, codeStation: string): Promise<void> {
-    return this.geste(async () => {
+    return this.geste('rendre', async () => {
       const location = await this.appeler(this.api.restituer(reference, codeStation));
       await this.recharger();
       return (
@@ -77,7 +87,7 @@ export class ParcStore {
 
   /** Le geste long. */
   voirRapport(reference: string): Promise<void> {
-    return this.geste(async () => {
+    return this.geste('voir_rapport', async () => {
       const rapport = await this.appeler(this.api.rapport(reference));
       this._rapport.set(rapport);
       return `rapport de ${rapport.reference} établi`;
@@ -90,13 +100,25 @@ export class ParcStore {
    * Un geste de l'utilisateur générant un état d'attente d'un travail, un résultat,
    * et éventuellement un échec traduit.
    */
-  private async geste(travail: () => Promise<string>): Promise<void> {
+  private async geste(nom: NomGeste, travail: () => Promise<string>): Promise<void> {
     this._enCours.set(true);
     this._resultat.set({ etat: 'vide' });
+    const debut = performance.now();
     try {
       this._resultat.set({ etat: 'succes', message: await travail() });
+      this.journal.info('geste.termine', {
+        'geste.nom': nom,
+        'geste.duree_ms': Math.round(performance.now() - debut),
+      });
     } catch (cause) {
-      this._resultat.set({ etat: 'echec', echec: echecDepuis(cause) });
+      const echec = echecDepuis(cause);
+      this._resultat.set({ etat: 'echec', echec });
+      //  Le statut n'existe que si le service a répondu : on l'omet sinon.
+      this.journal.warn('geste.echec', {
+        'geste.nom': nom,
+        'echec.categorie': echec.categorie,
+        ...(echec.statut === undefined ? {} : { 'echec.statut': echec.statut }),
+      });
     } finally {
       this._enCours.set(false);
     }

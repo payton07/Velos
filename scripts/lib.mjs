@@ -33,6 +33,12 @@ export const SERVICES = {
   },
 };
 
+/** Dossier des journaux des services (un fichier JSON par service). */
+export const DOSSIER_JOURNAUX = path.join(RACINE, 'journaux');
+
+/** Chemin absolu du fichier de journal d'un service. */
+export const fichierJournal = (nom) => path.join(DOSSIER_JOURNAUX, `${nom}.log`);
+
 export const URL_LOCATIONS = 'http://127.0.0.1:8080';
 export const URL_PARC = 'http://127.0.0.1:8081';
 
@@ -91,10 +97,14 @@ export async function argumentsJvm(nom, jvmEnPlus = []) {
     );
   }
   //  UTF-8 de bout en bout, sinon la JVM écrit en Cp1252 sous Windows.
+  //  Le fichier de journal a un chemin ABSOLU, sous la racine : il ne dépend
+  //  donc pas du répertoire d'où l'on lance la commande. Il est placé avant
+  //  `jvmEnPlus`, pour qu'un argument supplémentaire puisse le remplacer.
   return [
     '-Dfile.encoding=UTF-8',
     '-Dsun.stdout.encoding=UTF-8',
     '-Dsun.stderr.encoding=UTF-8',
+    `-Dlogging.file.name=${fichierJournal(nom)}`,
     ...jvmEnPlus,
     '-jar',
     service.jar,
