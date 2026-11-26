@@ -1,0 +1,46 @@
+# Chaîne d'observabilité du projet (étape B1) : un Collector et un Jaeger.
+#
+#     docker compose -f observabilite/docker-compose.yml up -d
+#     docker compose -f observabilite/docker-compose.yml down
+#
+# Seuls le Collector et Jaeger sont conteneurisés. Les deux services Java se
+# lancent localement avec scripts/demarrer.mjs --agent : on garde ainsi la
+# main sur la JVM à laquelle l'agent s'attache, et on peut relancer un service
+# sans toucher à l'infrastructure.
+#
+# Topologie : JVM (agent) -> Collector:4317 -> Jaeger. Rien ne parle
+# directement à Jaeger : ses ports OTLP ne sont pas publiés sur l'hôte.
+#
+# Versions épinglées : un « latest » rendrait l'essai irreproductible d'une
+# année sur l'autre.
+
+# Nom de projet fixe : les conteneurs et le réseau portent le même préfixe,
+# quel que soit le dossier d'où l'on lance la commande.
+name: velos
+
+services:
+  collector:
+    image: otel/opentelemetry-collector:0.162.0
+    container_name: velos-collector
+    command: ["--config=/etc/otel/config.yaml"]
+    volumes:
+      - ./otel-collector-config.yaml:/etc/otel/config.yaml:ro
+    ports:
+      # OTLP/gRPC : c'est là que les deux agents Java exportent leurs spans.
+      # Le récepteur OTLP/HTTP (4318, avec CORS pour le navigateur) viendra
+      # en B3, quand le frontal émettra lui aussi de la télémétrie.
+      - "4317:4317"
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/jaeger:2.22.0
+    container_name: velos-jaeger
+    ports:
+      # Seule l'interface web (et son API de lecture) est publiée sur l'hôte.
+      - "16686:16686"
+    # Le port OTLP de Jaeger reste interne au réseau du projet : seul le
+    # Collector l'atteint, sous le nom « jaeger ». Le stockage est en
+    # mémoire : les traces disparaissent quand on recrée le conteneur.
+    expose:
+      - "4317"

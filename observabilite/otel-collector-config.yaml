@@ -1,0 +1,48 @@
+# OpenTelemetry Collector du projet (étape B1).
+#
+# Le Collector est le seul point d'entrée de la télémétrie : il reçoit,
+# traite, puis exporte. Les services ne connaissent que lui ; si l'on change
+# de backend, on ne touche qu'à ce fichier.
+
+receivers:
+  otlp:
+    protocols:
+      # Pour les deux services Java : l'agent est configuré explicitement en
+      # gRPC vers localhost:4317 (scripts/lib.mjs). Sans cette option, l'agent
+      # 2.x exporterait en http/protobuf vers 4318, qu'on n'ouvre pas encore.
+      grpc:
+        endpoint: 0.0.0.0:4317
+      # Le récepteur HTTP (0.0.0.0:4318, avec un bloc cors limité à
+      # http://localhost:4200) sera ajouté en B3 pour le navigateur.
+
+processors:
+  # Un seul traitement, et il est justifié : regrouper les spans en lots
+  # réduit le nombre d'envois vers Jaeger. Une seconde au plus d'attente,
+  # pour que la trace apparaisse vite pendant l'essai.
+  batch:
+    timeout: 1s
+
+exporters:
+  # Vers Jaeger, en OTLP sur le réseau interne du projet. Jaeger accepte OTLP
+  # nativement : plus besoin de l'ancien exportateur « jaeger ». Le type
+  # s'écrit « otlp_grpc » (« otlp » seul est un alias déprécié).
+  otlp_grpc/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      # Trafic entre deux conteneurs du même réseau, jamais exposé.
+      insecure: true
+
+  # Diagnostic : un résumé de ce qui entre, visible avec
+  # `docker compose -f observabilite/docker-compose.yml logs -f collector`.
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_grpc/jaeger, debug]
+  telemetry:
+    logs:
+      level: info
