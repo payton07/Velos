@@ -22,6 +22,7 @@ import hai913i.tp3.locations.parc.MouvementDistant;
 import hai913i.tp3.locations.parc.ParcDistant;
 import hai913i.tp3.locations.parc.ParcIndisponible;
 import hai913i.tp3.locations.parc.StationDistante;
+import io.opentelemetry.api.OpenTelemetry;
 
 /**
  * Les règles de la location, sans Spring, sans base et sans réseau.
@@ -139,7 +140,8 @@ class ServiceLocationsTest {
     private final ParcDouble parc = new ParcDouble();
     private final HorlogePas horloge = new HorlogePas();
     private final ServiceLocations service =
-            new ServiceLocations(depot, parc, new Abonnes(), horloge);
+            new ServiceLocations(depot, parc, new Abonnes(), horloge,
+                                 OpenTelemetry.noop().getTracer("test"));
 
     @Test
     void ouvre_une_location_et_fait_retirer_un_velo() {
