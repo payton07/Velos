@@ -36,6 +36,7 @@ import hai913i.tp3.locations.parc.ParcInjoignable;
 import hai913i.tp3.locations.parc.ParcReponseAnormale;
 import hai913i.tp3.locations.parc.StationDistante;
 import hai913i.tp3.locations.parc.StationInconnue;
+import io.opentelemetry.api.OpenTelemetry;
 
 /**
  * Les journaux du service des locations (étape A2, grille A1).
@@ -119,7 +120,8 @@ class JournalServiceLocationsTest {
 
     private final ParcDouble parc = new ParcDouble();
     private final ServiceLocations service = new ServiceLocations(new DepotMemoire(), parc,
-            new Abonnes(), Clock.fixed(Instant.parse("2026-11-04T09:00:00Z"), ZoneOffset.UTC));
+            new Abonnes(), Clock.fixed(Instant.parse("2026-11-04T09:00:00Z"), ZoneOffset.UTC),
+            OpenTelemetry.noop().getTracer("test"));
 
     private final Logger journaliseur = (Logger) LoggerFactory.getLogger(ServiceLocations.class);
     private final ListAppender<ILoggingEvent> capture = new ListAppender<>();

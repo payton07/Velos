@@ -121,6 +121,8 @@ Le sujet dit ce qui est attendu.
 | Agent Java OpenTelemetry | **2.32.0** (`node resources/telecharger-agent.mjs`) |
 | OpenTelemetry Collector  | **0.162.0** (image Docker épinglée)         |
 | Jaeger                   | **2.22.0** (image Docker épinglée)          |
+| API OpenTelemetry Java   | **1.66.0** (BOM importé, aligné sur l'agent) · annotations **2.32.0** |
+| `@opentelemetry/api`     | **1.9.1** (version exacte, la 1.10.0 bloquerait le SDK du navigateur) |
 
 Java 17 est le minimum.
 Node doit satisfaire `^20.19.0 || ^22.12.0 || ^24.0.0` (exigence d'Angular 21).
@@ -205,9 +207,10 @@ Les valeurs attendues sont dans `resources/ATTENDU.md`.
 ## 8. Tests
 
 ```
-mvn -f parc/pom.xml test            9 tests
-mvn -f locations/pom.xml test      15 tests
-cd frontend && npm test            15 tests
+mvn -f parc/pom.xml test               26 tests
+mvn -f locations/pom.xml test          62 tests
+cd frontend && npm test                29 tests
+node --test scripts/test/*.test.mjs    71 tests
 ```
 
 Les tests des services ne demandent ni réseau ni base externe.

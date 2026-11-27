@@ -14,11 +14,16 @@
  * un seul événement, <code>geste.termine</code> (INFO) ou <code>geste.echec</code>
  * (WARN). On n'y met jamais la demande envoyée, ni le corps ou le message de
  * l'erreur : seulement le nom du geste et des catégories.</p>
+ *
+ * <p>Traces (étape B2, même ligne de la grille) : chaque geste ouvre un span
+ * <code>geste.&lt;nom&gt;</code> qui couvre toutes ses requêtes. En échec, il passe
+ * en ERROR et porte les mêmes catégories que <code>geste.echec</code>.</p>
  */
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { firstValueFrom, Observable } from 'rxjs';
 
-import { Journal } from '../core/observability/journal';
+import { Champs, Journal } from '../core/observability/journal';
+import { Observability } from '../core/observability/observability';
 import { Echec, echecDepuis } from './parc-errors';
 import { ParcApi } from './parc-api';
 import { Location, Rapport, Station } from './parc-models';
@@ -35,6 +40,7 @@ export type Resultat =
 export class ParcStore {
   private readonly api = inject(ParcApi);
   private readonly journal = inject(Journal);
+  private readonly observability = inject(Observability);
 
   private readonly _stations = signal<readonly Station[]>([]);
   private readonly _locations = signal<readonly Location[]>([]);
@@ -99,29 +105,37 @@ export class ParcStore {
   /**
    * Un geste de l'utilisateur générant un état d'attente d'un travail, un résultat,
    * et éventuellement un échec traduit.
+   *
+   * <p>Le geste entier se déroule dans son span : le travail, le journal et l'échec.
+   * Le nom du span vient du geste, jamais de la route appelée.</p>
    */
   private async geste(nom: NomGeste, travail: () => Promise<string>): Promise<void> {
     this._enCours.set(true);
     this._resultat.set({ etat: 'vide' });
     const debut = performance.now();
-    try {
-      this._resultat.set({ etat: 'succes', message: await travail() });
-      this.journal.info('geste.termine', {
-        'geste.nom': nom,
-        'geste.duree_ms': Math.round(performance.now() - debut),
-      });
-    } catch (cause) {
-      const echec = echecDepuis(cause);
-      this._resultat.set({ etat: 'echec', echec });
-      //  Le statut n'existe que si le service a répondu : on l'omet sinon.
-      this.journal.warn('geste.echec', {
-        'geste.nom': nom,
-        'echec.categorie': echec.categorie,
-        ...(echec.statut === undefined ? {} : { 'echec.statut': echec.statut }),
-      });
-    } finally {
-      this._enCours.set(false);
-    }
+    await this.observability.avecSpan(`geste.${nom}`, async (geste) => {
+      try {
+        this._resultat.set({ etat: 'succes', message: await travail() });
+        this.journal.info('geste.termine', {
+          'geste.nom': nom,
+          'geste.duree_ms': Math.round(performance.now() - debut),
+        });
+      } catch (cause) {
+        const echec = echecDepuis(cause);
+        this._resultat.set({ etat: 'echec', echec });
+        //  Le statut n'existe que si le service a répondu : on l'omet sinon.
+        //  Jamais echec.message : il recopie le détail de la réponse, qui peut
+        //  contenir un code de station ou une référence saisis.
+        const champs: Champs = {
+          'echec.categorie': echec.categorie,
+          ...(echec.statut === undefined ? {} : { 'echec.statut': echec.statut }),
+        };
+        geste.echouer(echec.categorie, champs);
+        this.journal.warn('geste.echec', { 'geste.nom': nom, ...champs });
+      } finally {
+        this._enCours.set(false);
+      }
+    });
   }
 
   /** Recharge stations et locations après un geste qui les modifie. */

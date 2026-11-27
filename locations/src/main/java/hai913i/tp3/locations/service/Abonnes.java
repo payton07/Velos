@@ -8,6 +8,8 @@ import java.util.Map;
 
 import org.springframework.stereotype.Component;
 
+import io.opentelemetry.instrumentation.annotations.WithSpan;
+
 /**
  * Les abonnés du service, et la vérification de leur mot de passe.
  *
@@ -33,9 +35,21 @@ public class Abonnes {
     /**
      * Vérifie l'abonné.
      *
+     * <p>Span {@code abonne.verification} (étape B2, grille ligne 3) : la première
+     * étape de l'ouverture, en pur Java, sans entrée ni sortie que l'agent saurait
+     * voir. Faire apparaître l'étape suffit, d'où l'annotation plutôt qu'un span
+     * explicite. Aucun paramètre n'est marqué {@code @SpanAttribute} : ce sont
+     * l'adresse et le mot de passe. En cas de refus, l'agent enregistre l'exception
+     * {@link AbonneRefuse}, dont le message est fixe et ne contient ni l'un ni
+     * l'autre.</p>
+     *
+     * <p>C'est l'agent qui lit l'annotation dans le code compilé : sans lui, elle
+     * n'a aucun effet.</p>
+     *
      * @return le domaine de l'adresse (seule information conservée ensuite)
      * @throws AbonneRefuse l'adresse est inconnue ou le mot de passe est faux
      */
+    @WithSpan("abonne.verification")
     public String verifier(String courriel, String motDePasse) {
         String attendue = courriel == null ? null : EMPREINTES.get(courriel);
         String obtenue = empreinte(motDePasse);

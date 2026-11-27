@@ -11,6 +11,12 @@ import hai913i.tp3.parc.depot.ParcDepot;
 import hai913i.tp3.parc.domaine.EtatVelo;
 import hai913i.tp3.parc.domaine.Station;
 import hai913i.tp3.parc.domaine.Velo;
+import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
+import io.opentelemetry.api.trace.Tracer;
+import io.opentelemetry.context.Scope;
 
 /**
  * Les règles du parc.
@@ -24,11 +30,23 @@ import hai913i.tp3.parc.domaine.Velo;
  * {@code parc.mouvement_refuse} en WARN, avec son motif précis, écrit là où la faute
  * est levée. {@link #station(String)} n'écrit rien : elle sert aussi à la lecture
  * d'une station et au rapport, où il n'y a aucun mouvement à refuser.</p>
+ *
+ * <p>Traces (étape B2, grille lignes 1 et 5) : un seul span explicite,
+ * {@code parc.consolidation_indice}, autour de la consolidation que l'exploitation
+ * trouve lente. Un refus de mouvement n'ouvre pas de span : le span SERVER de l'agent
+ * est déjà exactement cette opération, on lui ajoute seulement l'événement
+ * {@code parc.mouvement_refuse}.</p>
  */
 @Service
 public class ServiceParc {
 
     private static final Logger JOURNAL = LoggerFactory.getLogger(ServiceParc.class);
+
+    private static final AttributeKey<String> STATION = AttributeKey.stringKey("parc.station");
+    private static final AttributeKey<String> OPERATION = AttributeKey.stringKey("parc.operation");
+    private static final AttributeKey<String> MOTIF = AttributeKey.stringKey("parc.motif");
+    private static final AttributeKey<Long> VELOS_CONSOLIDES =
+            AttributeKey.longKey("parc.velos_consolides");
 
     /**
      * Ce qu'on journalise à la place d'un code qu'aucune station ne porte.
@@ -41,10 +59,13 @@ public class ServiceParc {
 
     private final ParcDepot depot;
     private final int consolidationMs;
+    private final Tracer tracer;
 
-    ServiceParc(ParcDepot depot, @Value("${parc.consolidation-ms:500}") int consolidationMs) {
+    ServiceParc(ParcDepot depot, @Value("${parc.consolidation-ms:500}") int consolidationMs,
+                Tracer tracer) {
         this.depot = depot;
         this.consolidationMs = consolidationMs;
+        this.tracer = tracer;
     }
 
     public List<Station> stations() {
@@ -120,17 +141,45 @@ public class ServiceParc {
      * La consolidation prend un temps <b>fixe et volontairement long</b>.
      * C'est l'opération que l'exploitation trouve lente.</p>
      *
+     * <p>Span {@code parc.consolidation_indice} (Q1) : l'agent ne voit que la requête
+     * HTTP et les deux lectures en base, quelques millisecondes sur plus de 500. Le
+     * reste se passe dans notre code, qu'aucune bibliothèque instrumentée ne traverse.
+     * L'événement {@code parc.velos_lus} marque la fin de la lecture : tout ce qui suit
+     * dans le span est la consolidation elle-même.</p>
+     *
+     * <p>Le {@code catch} est à l'intérieur du bloc où le span est courant, et le span
+     * se ferme dans le {@code finally} : ainsi, tout ce qu'on écrirait dans le
+     * {@code catch} porterait encore l'identifiant du span.</p>
+     *
      * @throws StationIntrouvable le code ne correspond à aucune station
      */
     public int indiceRotation(String code) {
-        Station station = station(code);
-        List<Velo> velos = depot.velosDe(station.code());
-        attendre(consolidationMs);
-        if (velos.isEmpty()) {
-            return 0;
+        Span span = tracer.spanBuilder("parc.consolidation_indice").startSpan();
+        try (Scope portee = span.makeCurrent()) {
+            try {
+                Station station = station(code);
+                //  Le code lu en base, jamais celui reçu : six valeurs possibles.
+                span.setAttribute(STATION, station.code());
+                List<Velo> velos = depot.velosDe(station.code());
+                span.setAttribute(VELOS_CONSOLIDES, (long) velos.size());
+                span.addEvent("parc.velos_lus",
+                              Attributes.of(VELOS_CONSOLIDES, (long) velos.size()));
+                attendre(consolidationMs);
+                if (velos.isEmpty()) {
+                    return 0;
+                }
+                long retirables = velos.stream()
+                        .filter(v -> v.etat() == EtatVelo.DISPONIBLE).count();
+                return (int) Math.round(100.0 * retirables / velos.size());
+            } catch (StationIntrouvable faute) {
+                //  Pas de recordException : le message de la faute contient le code saisi.
+                span.setAttribute(STATION, STATION_INCONNUE);
+                span.setStatus(StatusCode.ERROR, "station_introuvable");
+                throw faute;
+            }
+        } finally {
+            span.end();
         }
-        long retirables = velos.stream().filter(v -> v.etat() == EtatVelo.DISPONIBLE).count();
-        return (int) Math.round(100.0 * retirables / velos.size());
     }
 
     private static void attendre(int millisecondes) {
@@ -147,6 +196,12 @@ public class ServiceParc {
      * <p>On n'écrit que des codes : le message de la faute peut contenir un
      * identifiant de vélo, qu'aucune question ne demande. La station est un code
      * lu en base, ou {@link #STATION_INCONNUE}.</p>
+     *
+     * <p>Les mêmes champs vont en événement {@code parc.mouvement_refuse} sur le span
+     * courant, c'est-à-dire le span SERVER que l'agent a ouvert pour la requête : la
+     * trace dit alors, à elle seule, pourquoi le parc a refusé. On ne touche pas au
+     * statut de ce span, qui appartient à l'agent. Sans agent, le span courant est
+     * invalide et l'événement est ignoré.</p>
      */
     private static <E extends RuntimeException> E refus(String station, String operation,
                                                         String motif, E faute) {
@@ -155,6 +210,8 @@ public class ServiceParc {
                 .addKeyValue("parc.operation", operation)
                 .addKeyValue("parc.motif", motif)
                 .log();
+        Span.current().addEvent("parc.mouvement_refuse",
+                                Attributes.of(STATION, station, OPERATION, operation, MOTIF, motif));
         return faute;
     }
 }

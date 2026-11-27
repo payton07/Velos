@@ -1,0 +1,202 @@
+/**
+ * Les spans des gestes (étape B2, grille A1, ligne 8).
+ *
+ * <p>Le frontal n'installe aucun fournisseur en B2 : sans lui, l'API rend des spans
+ * qui n'émettent rien. Le temps du test, on enregistre donc un fournisseur du SDK
+ * qui garde les spans en mémoire, et on le retire après, pour ne pas gêner les
+ * autres tests.</p>
+ */
+import { HttpErrorResponse } from '@angular/common/http';
+import { TestBed } from '@angular/core/testing';
+import { SpanStatusCode, trace } from '@opentelemetry/api';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  ReadableSpan,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import { of, throwError } from 'rxjs';
+
+import { ABONNE, MOT_DE_PASSE, ParcApi } from '../../parc/parc-api';
+import { Location, Station } from '../../parc/parc-models';
+import { ParcStore } from '../../parc/parc-store';
+import { Observability } from './observability';
+
+const STATIONS: Station[] = [
+  {
+    code: 'ST-COMEDIE',
+    nom: 'Place de la Comédie',
+    capacite: 20,
+    velosDisponibles: 7,
+    horsService: false,
+    louable: true,
+  },
+];
+
+const EN_COURS: Location = {
+  reference: 'L-0001',
+  identifiantVelo: 'V-0006',
+  codeDepart: 'ST-COMEDIE',
+  codeArrivee: null,
+  dureeMinutes: 0,
+  montant: null,
+  etat: 'EN_COURS',
+};
+
+const CLOTUREE: Location = {
+  ...EN_COURS,
+  codeArrivee: 'ST-ARCEAUX',
+  dureeMinutes: 1,
+  montant: 1.05,
+  etat: 'CLOTUREE',
+};
+
+describe('Observability, un span par geste', () => {
+  let exportateur: InMemorySpanExporter;
+
+  beforeEach(() => {
+    exportateur = new InMemorySpanExporter();
+    const fournisseur = new BasicTracerProvider({
+      spanProcessors: [new SimpleSpanProcessor(exportateur)],
+    });
+    trace.setGlobalTracerProvider(fournisseur);
+  });
+
+  afterEach(() => {
+    trace.disable();
+  });
+
+  function spans(): ReadableSpan[] {
+    return exportateur.getFinishedSpans();
+  }
+
+  /** Le magasin, sur un double de l'API qui compte les requêtes envoyées. */
+  function configurer(api: Partial<ParcApi>) {
+    let requetes = 0;
+    const compte: Partial<ParcApi> = {};
+    for (const [nom, appel] of Object.entries(api)) {
+      (compte as Record<string, unknown>)[nom] = (...args: unknown[]) => {
+        requetes++;
+        return (appel as (...a: unknown[]) => unknown)(...args);
+      };
+    }
+    TestBed.configureTestingModule({ providers: [{ provide: ParcApi, useValue: compte }] });
+    return { store: TestBed.inject(ParcStore), requetes: () => requetes };
+  }
+
+  it('un geste a trois requetes produit un seul span geste.louer', async () => {
+    const { store, requetes } = configurer({
+      ouvrir: () => of(EN_COURS),
+      stations: () => of(STATIONS),
+      locations: () => of([EN_COURS]),
+    });
+
+    await store.louer('ST-COMEDIE');
+
+    expect(requetes()).toBe(3);
+    expect(spans()).toHaveLength(1);
+    const [span] = spans();
+    expect(span.name).toBe('geste.louer');
+    expect(span.instrumentationScope.name).toBe('hai913i.tp3.frontal');
+    expect(span.status.code).toBe(SpanStatusCode.UNSET);
+    expect(span.attributes).toEqual({});
+    expect(span.ended).toBe(true);
+  });
+
+  it('chacun des quatre gestes ouvre son span geste.<nom>', async () => {
+    const { store } = configurer({
+      stations: () => of(STATIONS),
+      locations: () => of([CLOTUREE]),
+      ouvrir: () => of(EN_COURS),
+      restituer: () => of(CLOTUREE),
+      rapport: () =>
+        of({ reference: 'L-0001', codeDepart: 'ST-COMEDIE', indiceRotation: 100, locationsDepuis: 1 }),
+    });
+
+    await store.rafraichir();
+    await store.louer('ST-COMEDIE');
+    await store.rendre('L-0001', 'ST-ARCEAUX');
+    await store.voirRapport('L-0001');
+
+    expect(spans().map((s) => s.name)).toEqual([
+      'geste.rafraichir',
+      'geste.louer',
+      'geste.rendre',
+      'geste.voir_rapport',
+    ]);
+    //  Des noms de geste, jamais une route ni une référence.
+    for (const s of spans()) {
+      expect(s.name).toMatch(/^[a-z]+(\.[a-z_]+)+$/);
+    }
+  });
+
+  it('un refus met le span en ERROR avec la categorie, sans la demande ni le detail', async () => {
+    const { store } = configurer({
+      ouvrir: () =>
+        throwError(
+          () =>
+            new HttpErrorResponse({
+              status: 409,
+              error: { detail: 'aucun vélo disponible à la station ST-GARE' },
+            }),
+        ),
+    });
+
+    await store.louer('ST-GARE');
+
+    expect(spans()).toHaveLength(1);
+    const [span] = spans();
+    expect(span.name).toBe('geste.louer');
+    expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: 'refus-du-service' });
+    expect(span.attributes).toEqual({
+      'echec.categorie': 'refus-du-service',
+      'echec.statut': 409,
+    });
+    const tout = JSON.stringify({ attributs: span.attributes, statut: span.status, evenements: span.events });
+    expect(tout).not.toContain('ST-GARE');
+    expect(tout).not.toContain('aucun vélo');
+    expect(tout).not.toContain(ABONNE);
+    expect(tout).not.toContain(MOT_DE_PASSE);
+    expect(span.events).toEqual([]);
+  });
+
+  it('un service injoignable omet le statut HTTP, qui n existe pas', async () => {
+    const { store } = configurer({
+      stations: () => throwError(() => new HttpErrorResponse({ status: 0 })),
+    });
+
+    await store.rafraichir();
+
+    const [span] = spans();
+    expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: 'injoignable' });
+    expect(span.attributes).toEqual({ 'echec.categorie': 'injoignable' });
+  });
+
+  it('une promesse rejetee met le span en ERROR inattendu et rend la faute', async () => {
+    const observability = TestBed.inject(Observability);
+    const faute = new Error('ST-ZXVOLETANDEM introuvable');
+
+    await expect(
+      observability.avecSpan('geste.essai', async () => {
+        throw faute;
+      }),
+    ).rejects.toBe(faute);
+
+    const [span] = spans();
+    expect(span.name).toBe('geste.essai');
+    expect(span.status).toEqual({ code: SpanStatusCode.ERROR, message: 'inattendu' });
+    //  Pas d'exception enregistrée : son message pourrait recopier une saisie.
+    expect(span.events).toEqual([]);
+    expect(JSON.stringify(span.attributes)).not.toContain('ZXVOLETANDEM');
+    expect(span.ended).toBe(true);
+  });
+
+  it('le travail recoit l identifiant de la trace de son span', async () => {
+    const observability = TestBed.inject(Observability);
+
+    const traceId = await observability.avecSpan('geste.essai', async (geste) => geste.traceId);
+
+    expect(traceId).toBe(spans()[0].spanContext().traceId);
+    expect(traceId).toMatch(/^[0-9a-f]{32}$/);
+  });
+});

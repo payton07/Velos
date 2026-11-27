@@ -1,5 +1,5 @@
 /**
- * Contrôle de bout en bout des traces (point de contrôle B1).
+ * Contrôle de bout en bout des traces (points de contrôle B1 et B2).
  *
  * <p>Procédure, depuis la racine (détaillée dans le README) :</p>
  *
@@ -15,6 +15,10 @@
  * web, du client HTTP, de Spring Data, d'Hibernate et de JDBC. Il imprime
  * ensuite l'inventaire des spans et le nombre de spans de chaque trace de
  * scénario.</p>
+ *
+ * <p>Étape B2 : il vérifie en plus nos spans manuels (consolidation de l'indice,
+ * ouverture, restitution, vérification de l'abonné), leur parent, leurs attributs,
+ * leurs statuts d'échec, leurs noms, et l'événement de refus du parc.</p>
  *
  * <p>Code de sortie : 0 si tout est conforme, 1 si un contrôle échoue,
  * 2 si Jaeger ne répond pas.</p>
@@ -56,12 +60,17 @@ const enMs = (nano) => Number(BigInt(nano ?? 0) / 1000n) / 1000;
 /** Valeur d'un attribut OTLP, quel que soit son type (stringValue, intValue...). */
 const valeur = (v) => (v && typeof v === 'object' ? Object.values(v)[0] : v);
 
+/** Liste d'attributs OTLP vers un objet clé → valeur. */
+const attributs = (liste) => Object.fromEntries((liste ?? []).map((a) => [a.key, valeur(a.value)]));
+
 /**
  * Aplatit une réponse de l'API v3 de Jaeger (ou une liste de réponses) en une
  * liste de spans.
  *
  * @return [{ traceId, spanId, parentSpanId, nom, genre, service, tracer,
- *           statut, debut, fin, attributs }], debut et fin en millisecondes
+ *           statut, message, debut, fin, attributs, evenements }], debut et fin
+ *         en millisecondes, message la description du statut ('' sans elle),
+ *         evenements une liste de { nom, attributs }
  */
 export function aplatir(reponseJaeger) {
   const lots = Array.isArray(reponseJaeger) ? reponseJaeger : [reponseJaeger];
@@ -82,9 +91,11 @@ export function aplatir(reponseJaeger) {
             service,
             tracer,
             statut: nommer(s.status?.code, STATUTS, 'STATUS_CODE_'),
+            message: s.status?.message ?? '',
             debut: enMs(s.startTimeUnixNano),
             fin: enMs(s.endTimeUnixNano),
-            attributs: Object.fromEntries((s.attributes ?? []).map((a) => [a.key, valeur(a.value)])),
+            attributs: attributs(s.attributes),
+            evenements: (s.events ?? []).map((e) => ({ nom: e.name, attributs: attributs(e.attributes) })),
           });
         }
       }
@@ -151,6 +162,99 @@ export function controler({ services, spans }) {
   for (const t of TRACERS_ATTENDUS) {
     verifier(`restitution : tracer ${t}`, tracers.has(t), [...tracers].join(', ') || 'aucun');
   }
+  return resultats;
+}
+
+/** Les six stations du parc : les seules valeurs admises pour `parc.station`. */
+export const STATIONS = ['ST-ARCEAUX', 'ST-COMEDIE', 'ST-GARE', 'ST-MOSSON', 'ST-PEYROU', 'ST-TRIOLET'];
+
+/** Un nom métier : des mots en minuscules séparés par des points, sans `/` ni majuscule. */
+export const NOM_METIER = /^[a-z]+(\.[a-z_]+)+$/;
+
+/** Le préfixe des tracers de notre code (les deux services et le frontal). */
+export const PREFIXE_TRACERS = 'hai913i.tp3.';
+
+/**
+ * Compare nos spans manuels au point de contrôle B2.
+ *
+ * <p>Chaque contrôle cherche au moins un span conforme dans la fenêtre : les
+ * scénarios en produisent un de chaque. Le parent et les enfants sont cherchés
+ * dans la même trace, par leur identifiant.</p>
+ *
+ * @param spans tous les spans aplatis (et dédoublonnés) de la fenêtre
+ * @return la liste des six contrôles, chacun { libelle, ok, obtenu }
+ */
+export function controlerB2(spans) {
+  const resultats = [];
+  const verifier = (libelle, ok, obtenu) => resultats.push({ libelle, ok, obtenu });
+  const index = new Map(spans.map((s) => [`${s.traceId}/${s.spanId}`, s]));
+  const parent = (s) => (s.parentSpanId ? index.get(`${s.traceId}/${s.parentSpanId}`) : undefined);
+  const enfants = (s) => spans.filter((e) => e.traceId === s.traceId && e.parentSpanId === s.spanId);
+  const nommes = (nom) => spans.filter((s) => s.nom === nom);
+  const aEvenement = (s, nom) => (s.evenements ?? []).some((e) => e.nom === nom);
+  const compte = (liste) => `${liste.length} trouvé(s)`;
+
+  //  1. La consolidation (Q1), sous le SERVER du parc, avec la station et l'événement de lecture.
+  const consolidations = nommes('parc.consolidation_indice');
+  verifier(
+    'B2 : parc.consolidation_indice sous GET indice-rotation, station, parc.velos_lus',
+    consolidations.some((s) => {
+      const p = parent(s);
+      return p?.genre === 'SERVER' && p.nom === 'GET /stations/{code}/indice-rotation'
+        && STATIONS.includes(s.attributs['parc.station']) && aEvenement(s, 'parc.velos_lus');
+    }),
+    compte(consolidations),
+  );
+
+  //  2. L'ouverture, sous le SERVER POST /locations, avec ses étapes pour enfants.
+  const ouvertures = nommes('location.ouverture');
+  verifier(
+    'B2 : location.ouverture sous POST /locations, enfants abonne.verification et CLIENT',
+    ouvertures.some((s) => {
+      const p = parent(s);
+      const e = enfants(s);
+      return p?.genre === 'SERVER' && p.nom === 'POST /locations'
+        && e.some((x) => x.nom === 'abonne.verification') && e.some((x) => x.genre === 'CLIENT');
+    }),
+    compte(ouvertures),
+  );
+
+  //  3. La restitution (Q3), avec sa durée et son montant.
+  const restitutions = nommes('location.restitution');
+  verifier(
+    'B2 : location.restitution avec location.montant et location.duree_minutes',
+    restitutions.some((s) => s.attributs['location.montant'] !== undefined
+      && s.attributs['location.duree_minutes'] !== undefined),
+    compte(restitutions),
+  );
+
+  //  4. Les échecs (Q2) : le refus du parc (scénario 3) et l'abonné refusé (scénario 5).
+  const enErreur = (motif) => ouvertures.filter((s) => s.statut === 'ERROR' && s.message === motif);
+  const refusParc = enErreur('mouvement_refuse');
+  const refusAbonne = enErreur('abonne_refuse').filter((s) =>
+    enfants(s).some((e) => e.nom === 'abonne.verification' && e.statut === 'ERROR'));
+  verifier(
+    'B2 : ouverture en ERROR mouvement_refuse, et abonne_refuse avec sa vérification',
+    refusParc.length > 0 && refusAbonne.length > 0,
+    `mouvement_refuse : ${refusParc.length}, abonne_refuse : ${refusAbonne.length}`,
+  );
+
+  //  5. Nos spans portent un nom métier, jamais une route.
+  const notres = spans.filter((s) => s.tracer.startsWith(PREFIXE_TRACERS));
+  const malNommes = [...new Set(notres.filter((s) => !NOM_METIER.test(s.nom)).map((s) => s.nom))];
+  verifier(
+    `B2 : les spans des tracers ${PREFIXE_TRACERS}* ont un nom métier`,
+    notres.length > 0 && malNommes.length === 0,
+    notres.length ? malNommes.join(', ') : 'aucun span de nos tracers',
+  );
+
+  //  6. Le motif précis du parc, en événement sur le SERVER du retrait.
+  const retraits = spans.filter((s) => s.genre === 'SERVER' && s.nom === 'POST /stations/{code}/retrait');
+  verifier(
+    'B2 : parc.mouvement_refuse sur un SERVER POST /stations/{code}/retrait',
+    retraits.some((s) => aEvenement(s, 'parc.mouvement_refuse')),
+    `${retraits.length} retrait(s), aucun ne porte l'événement`,
+  );
   return resultats;
 }
 
@@ -241,7 +345,9 @@ async function principal() {
   }
 
   const spans = dedoublonner(aplatir(reponses));
-  const resultats = controler({ services, spans });
+  const resultatsB1 = controler({ services, spans });
+  const resultatsB2 = controlerB2(spans);
+  const resultats = [...resultatsB1, ...resultatsB2];
   for (const r of resultats) {
     console.log(`  ${r.ok ? 'OK  ' : 'ECHEC'} ${r.libelle.padEnd(62)} ${r.ok ? '' : `obtenu : ${r.obtenu}`}`);
   }
@@ -261,7 +367,7 @@ async function principal() {
 
   const echecs = resultats.filter((r) => !r.ok).length;
   console.log(echecs === 0
-    ? `\nOK : traces conformes au point de contrôle B1 (${resultats.length} contrôles).`
+    ? `\nOK : traces conformes aux points de contrôle B1 et B2 (${resultatsB1.length} + ${resultatsB2.length} contrôles).`
     : `\nECHEC : ${echecs} contrôle(s). Les services ont-ils été démarrés avec --agent, et les scénarios rejoués ?`);
   process.exitCode = echecs === 0 ? 0 : 1;
 }
