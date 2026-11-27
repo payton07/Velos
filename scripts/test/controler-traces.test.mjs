@@ -1,5 +1,5 @@
 /**
- * Tests du contrôle des traces (point de contrôle B1), sur des réponses de
+ * Tests du contrôle des traces (points de contrôle B1 et B2), sur des réponses de
  * l'API v3 de Jaeger écrites à la main au format OTLP JSON : ni Jaeger ni les
  * services n'ont besoin de tourner.
  */
@@ -10,8 +10,10 @@ import {
   OPERATION_RESTITUTION,
   SPANS_MINIMUM,
   TRACERS_ATTENDUS,
+  NOM_METIER,
   aplatir,
   controler,
+  controlerB2,
   dedoublonner,
   inventaire,
   parTrace,
@@ -28,7 +30,7 @@ const nano = (ms) => String(T0 + BigInt(ms) * 1_000_000n);
  * Un span OTLP. `debut` et `duree` en millisecondes depuis T0 ; les autres
  * champs sont repris tels quels (genre et statut en nombre ou en chaîne).
  */
-function span({ trace, id, parent, nom, genre = 1, statut, debut = 0, duree = 1, attributs = {} }) {
+function span({ trace, id, parent, nom, genre = 1, statut, message, debut = 0, duree = 1, attributs = {}, evenements }) {
   return {
     traceId: trace,
     spanId: id,
@@ -37,12 +39,23 @@ function span({ trace, id, parent, nom, genre = 1, statut, debut = 0, duree = 1,
     kind: genre,
     startTimeUnixNano: nano(debut),
     endTimeUnixNano: nano(debut + duree),
-    ...(statut === undefined ? {} : { status: { code: statut } }),
-    attributes: Object.entries(attributs).map(([key, v]) => ({
-      key,
-      value: typeof v === 'number' ? { intValue: String(v) } : { stringValue: v },
-    })),
+    ...(statut === undefined ? {} : { status: { code: statut, ...(message ? { message } : {}) } }),
+    attributes: enOtlp(attributs),
+    ...(evenements ? {
+      events: evenements.map(({ nom: n, attributs: a = {} }) => ({
+        timeUnixNano: nano(debut), name: n, attributes: enOtlp(a),
+      })),
+    } : {}),
   };
+}
+
+/** Attributs OTLP : entier, décimal ou chaîne, comme Jaeger les rend. */
+function enOtlp(attributs) {
+  return Object.entries(attributs).map(([key, v]) => ({
+    key,
+    value: typeof v !== 'number' ? { stringValue: v }
+      : Number.isInteger(v) ? { intValue: String(v) } : { doubleValue: v },
+  }));
 }
 
 /**
@@ -276,4 +289,173 @@ test("inventaire : une ligne par service, tracer et genre, opérations raccourci
   assert.deepEqual(hib.operations, ['SELECT Location']);
   const jdbcParc = lignes.find((l) => l.service === 'parc' && l.tracer === JDBC);
   assert.deepEqual(jdbcParc.operations, ['CREATE table', 'SELECT velos']);
+});
+
+//  aplatir, ajouts de B2
+
+test('aplatir : description du statut et événements, avec leurs attributs', () => {
+  const r = lot([{ service: 'parc', tracer: 'hai913i.tp3.parc', spans: [
+    span({ trace: 't', id: 'a', nom: 'parc.consolidation_indice', statut: 'STATUS_CODE_ERROR', message: 'station_introuvable',
+      evenements: [{ nom: 'parc.velos_lus', attributs: { 'parc.velos_consolides': 4 } }] }),
+    span({ trace: 't', id: 'b', nom: 'x', attributs: { 'location.montant': 1.05 } }),
+  ] }]);
+  const [a, b] = aplatir(r);
+  assert.equal(a.message, 'station_introuvable');
+  assert.deepEqual(a.evenements, [{ nom: 'parc.velos_lus', attributs: { 'parc.velos_consolides': '4' } }]);
+  assert.equal(b.message, '');
+  assert.deepEqual(b.evenements, []);
+  assert.equal(b.attributs['location.montant'], 1.05);
+});
+
+//  controlerB2
+
+const LOCATIONS = 'hai913i.tp3.locations';
+const PARC = 'hai913i.tp3.parc';
+const ANNOTATIONS = 'io.opentelemetry.opentelemetry-instrumentation-annotations-1.16';
+
+/**
+ * Une fenêtre réduite qui passe les six contrôles B2 : un rapport, une ouverture
+ * réussie, une restitution, un refus du parc (409) et un abonné refusé (401).
+ * Chaque option casse un seul contrôle.
+ */
+function fenetreB2({
+  consolidationSansParent = false,
+  consolidationSansEvenement = false,
+  stationSaisie = false,
+  ouvertureSansAbonne = false,
+  ouvertureSansClient = false,
+  ouvertureSousAutreServeur = false,
+  restitutionSansMontant = false,
+  sansRefusParc = false,
+  verificationSansErreur = false,
+  nomEnRoute = false,
+  sansEvenementRetrait = false,
+} = {}) {
+  const groupes = [];
+  const ajouter = (service, tracer, s) => {
+    let g = groupes.find((x) => x.service === service && x.tracer === tracer);
+    if (!g) groupes.push((g = { service, tracer, spans: [] }));
+    g.spans.push(s);
+  };
+
+  //  Rapport : SERVER du parc, puis la consolidation et son événement de lecture.
+  ajouter('parc', TOMCAT, span({ trace: 'rap', id: 'r1', nom: 'GET /stations/{code}/indice-rotation', genre: 2 }));
+  ajouter('parc', PARC, span({
+    trace: 'rap', id: 'r2', parent: consolidationSansParent ? undefined : 'r1', nom: 'parc.consolidation_indice',
+    attributs: { 'parc.station': stationSaisie ? 'ST-ZXVOLETANDEM' : 'ST-COMEDIE', 'parc.velos_consolides': 8 },
+    evenements: consolidationSansEvenement ? [] : [{ nom: 'parc.velos_lus', attributs: { 'parc.velos_consolides': 8 } }],
+  }));
+
+  //  Ouverture réussie : SERVER, span manuel, vérification et appel au parc pour enfants.
+  ajouter('locations', TOMCAT, span({
+    trace: 'ouv', id: 'o1', nom: ouvertureSousAutreServeur ? 'POST /locations/{reference}/restitution' : 'POST /locations', genre: 2,
+  }));
+  ajouter('locations', LOCATIONS, span({
+    trace: 'ouv', id: 'o2', parent: 'o1', nom: nomEnRoute ? 'POST /locations' : 'location.ouverture',
+    attributs: { 'location.reference': 'L-0001', 'location.station_depart': 'ST-COMEDIE' },
+  }));
+  if (!ouvertureSansAbonne) {
+    ajouter('locations', ANNOTATIONS, span({ trace: 'ouv', id: 'o3', parent: 'o2', nom: 'abonne.verification' }));
+  }
+  if (!ouvertureSansClient) {
+    ajouter('locations', HTTP_CLIENT, span({ trace: 'ouv', id: 'o4', parent: 'o2', nom: 'POST', genre: 3 }));
+  }
+
+  //  Restitution.
+  ajouter('locations', LOCATIONS, span({
+    trace: 'res', id: 's1', nom: 'location.restitution',
+    attributs: restitutionSansMontant
+      ? { 'location.reference': 'L-0001' }
+      : { 'location.reference': 'L-0001', 'location.duree_minutes': 1, 'location.montant': 1.05 },
+  }));
+
+  //  Scénario 3 : refus du parc, avec l'événement sur le SERVER du retrait.
+  ajouter('locations', LOCATIONS, span({
+    trace: 'r409', id: 'g1', nom: 'location.ouverture', statut: 2,
+    message: sansRefusParc ? 'parc_indisponible' : 'mouvement_refuse',
+    attributs: { 'location.motif': 'mouvement_refuse', 'location.station': 'ST-GARE' },
+  }));
+  ajouter('parc', TOMCAT, span({
+    trace: 'r409', id: 'g2', nom: 'POST /stations/{code}/retrait', genre: 2,
+    evenements: sansEvenementRetrait ? [] : [{
+      nom: 'parc.mouvement_refuse',
+      attributs: { 'parc.station': 'ST-GARE', 'parc.operation': 'retrait', 'parc.motif': 'aucun_velo' },
+    }],
+  }));
+
+  //  Scénario 5 : abonné refusé, la vérification en ERROR (posé par l'agent).
+  ajouter('locations', LOCATIONS, span({
+    trace: 'r401', id: 'a1', nom: 'location.ouverture', statut: 2, message: 'abonne_refuse',
+    attributs: { 'location.motif': 'abonne_refuse' },
+  }));
+  ajouter('locations', ANNOTATIONS, span({
+    trace: 'r401', id: 'a2', parent: 'a1', nom: 'abonne.verification', statut: verificationSansErreur ? undefined : 2,
+  }));
+  return aplatir(lot(groupes));
+}
+
+const LIBELLES_B2 = controlerB2(fenetreB2()).map((r) => r.libelle);
+const echecB2 = (options) => echecs(controlerB2(fenetreB2(options)));
+
+test('controlerB2 : la fenêtre réduite passe les six contrôles', () => {
+  const r = controlerB2(fenetreB2());
+  assert.equal(r.length, 6);
+  assert.deepEqual(echecs(r), []);
+});
+
+test('controlerB2 : contrôle 1, consolidation sans parent, sans événement ou à station saisie', () => {
+  for (const option of ['consolidationSansParent', 'consolidationSansEvenement', 'stationSaisie']) {
+    assert.deepEqual(echecB2({ [option]: true }), [LIBELLES_B2[0]], option);
+  }
+});
+
+test('controlerB2 : contrôle 2, ouverture sans vérification, sans CLIENT ou sous un autre SERVER', () => {
+  for (const option of ['ouvertureSansAbonne', 'ouvertureSansClient', 'ouvertureSousAutreServeur']) {
+    assert.deepEqual(echecB2({ [option]: true }), [LIBELLES_B2[1]], option);
+  }
+});
+
+test('controlerB2 : contrôle 3, restitution sans montant ni durée', () => {
+  assert.deepEqual(echecB2({ restitutionSansMontant: true }), [LIBELLES_B2[2]]);
+});
+
+test('controlerB2 : contrôle 4, refus du parc absent ou vérification de l abonné sans ERROR', () => {
+  assert.deepEqual(echecB2({ sansRefusParc: true }), [LIBELLES_B2[3]]);
+  const r = controlerB2(fenetreB2({ verificationSansErreur: true }));
+  assert.deepEqual(echecs(r), [LIBELLES_B2[3]]);
+  assert.equal(r[3].obtenu, 'mouvement_refuse : 1, abonne_refuse : 0');
+});
+
+test('controlerB2 : contrôle 5, un nom de route sur nos tracers est nommé dans l échec', () => {
+  const r = controlerB2(fenetreB2({ nomEnRoute: true }));
+  //  Le span manuel renommé n'est plus une ouverture : le contrôle 2 échoue aussi.
+  assert.deepEqual(echecs(r), [LIBELLES_B2[1], LIBELLES_B2[4]]);
+  assert.equal(r[4].obtenu, 'POST /locations');
+});
+
+test('controlerB2 : contrôle 5, aucun span de nos tracers fait échouer', () => {
+  const r = controlerB2(aplatir(lot([BRUIT])));
+  assert.equal(r[4].ok, false);
+  assert.equal(r[4].obtenu, 'aucun span de nos tracers');
+  //  Sur une fenêtre sans aucun span manuel, les six échouent, sans exception.
+  assert.equal(echecs(r).length, 6);
+});
+
+test('controlerB2 : contrôle 6, retrait refusé sans événement du parc', () => {
+  assert.deepEqual(echecB2({ sansEvenementRetrait: true }), [LIBELLES_B2[5]]);
+});
+
+test('controlerB2 : le parent est cherché dans la même trace', () => {
+  //  Même spanId de parent, mais dans une autre trace : ce n'est pas le parent.
+  const spans = fenetreB2().map((s) => (s.nom === 'GET /stations/{code}/indice-rotation' ? { ...s, traceId: 'autre' } : s));
+  assert.deepEqual(echecs(controlerB2(spans)), [LIBELLES_B2[0]]);
+});
+
+test('NOM_METIER : des noms métier, jamais une route ni une majuscule', () => {
+  for (const nom of ['parc.consolidation_indice', 'location.ouverture', 'abonne.verification', 'geste.voir_rapport']) {
+    assert.match(nom, NOM_METIER);
+  }
+  for (const nom of ['POST /locations', 'geste', 'Location.ouverture', 'location.L-0001', 'location.ouverture/']) {
+    assert.doesNotMatch(nom, NOM_METIER);
+  }
 });

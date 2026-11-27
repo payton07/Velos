@@ -136,7 +136,7 @@ export async function argumentsJvm(nom, jvmEnPlus = [], { agent = false } = {}) 
   }
   if (!(await existe(service.jar))) {
     throw new Error(
-      `jar absent — construisez le service :\n` +
+      `jar absent : construisez le service.\n` +
         `    mvn -f ${service.module}/pom.xml clean package`,
     );
   }
