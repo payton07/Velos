@@ -123,6 +123,13 @@ Le sujet dit ce qui est attendu.
 | Jaeger                   | **2.22.0** (image Docker épinglée)          |
 | API OpenTelemetry Java   | **1.66.0** (BOM importé, aligné sur l'agent) · annotations **2.32.0** |
 | `@opentelemetry/api`     | **1.9.1** (version exacte, la 1.10.0 bloquerait le SDK du navigateur) |
+| `@opentelemetry/sdk-trace-web` | **2.12.1** (fournisseur de traces du navigateur) |
+| `@opentelemetry/exporter-trace-otlp-http` | **0.223.2** (export OTLP/HTTP vers le Collector) |
+| `@opentelemetry/resources` · `semantic-conventions` | **2.12.1** · **1.45.0** |
+| `@opentelemetry/browser-instrumentation` | **0.11.0** (instrumentation de `fetch`, expérimentale) |
+
+Les paquets OpenTelemetry du navigateur sont épinglés en version exacte, tous sur la ligne qui accepte l'API 1.9.1 : les versions plus récentes de l'exportateur, des ressources et de l'instrumentation exigent l'API 1.10, que `sdk-trace-web` 2.12 refuse.
+Leur configuration tient dans un seul fichier, `frontend/src/app/core/observability/telemetry-bootstrap.ts`.
 
 Java 17 est le minimum.
 Node doit satisfaire `^20.19.0 || ^22.12.0 || ^24.0.0` (exigence d'Angular 21).
@@ -169,10 +176,10 @@ node scripts/demarrer.mjs parc -Dparc.consolidation-ms=1200
 
 Sous macOS, Linux et Git Bash, `sh scripts/demarrer.sh parc` fait la même chose.
 
-### Avec la chaîne d'observabilité (étape B1)
+### Avec la chaîne d'observabilité (étapes B1 à B3)
 
-Le Collector et Jaeger tournent dans Docker ; l'agent OpenTelemetry s'attache aux deux JVM avec `--agent`.
-L'ordre reste le même : la chaîne, puis le parc, puis les locations.
+Le Collector et Jaeger tournent dans Docker ; l'agent OpenTelemetry s'attache aux deux JVM avec `--agent`, et le navigateur exporte ses propres traces.
+L'ordre reste le même : la chaîne, puis le parc, puis les locations, puis l'interface web.
 
 ```
 docker compose -f observabilite/docker-compose.yml up -d
@@ -180,11 +187,20 @@ node resources/telecharger-agent.mjs          (une seule fois)
 node scripts/demarrer.mjs parc --agent        (terminal 1)
 node scripts/demarrer.mjs locations --agent   (terminal 2)
 node resources/scenarios.mjs
+cd frontend && npm start                      (terminal 3)
+```
+
+Puis, dans **http://localhost:4200**, cliquer « Louer » sur une station, puis « Rendre » sur la location ouverte, et enfin :
+
+```
 node scripts/controler-traces.mjs
 ```
 
-Les traces sont visibles sur **http://localhost:16686**.
-Pour arrêter : `Ctrl-C` dans les deux terminaux, puis `docker compose -f observabilite/docker-compose.yml down`.
+Le Collector écoute sur **4317** (OTLP/gRPC, les deux JVM) et sur **4318** (OTLP/HTTP, le navigateur, avec un CORS limité à `http://localhost:4200`).
+Les traces sont visibles sur **http://localhost:16686**, sous trois services : `parc`, `locations` et `velos-frontend`.
+Un clic sur « Louer » ou « Rendre » donne une seule trace, du geste du navigateur jusqu'aux requêtes SQL du parc.
+Les contrôles du point B3 exigent un geste fait dans le navigateur : avec les seuls scénarios, `controler-traces.mjs` échoue et dit quoi faire.
+Pour arrêter : `Ctrl-C` dans les trois terminaux, puis `docker compose -f observabilite/docker-compose.yml down`.
 
 ---
 
@@ -208,9 +224,9 @@ Les valeurs attendues sont dans `resources/ATTENDU.md`.
 
 ```
 mvn -f parc/pom.xml test               26 tests
-mvn -f locations/pom.xml test          62 tests
-cd frontend && npm test                29 tests
-node --test scripts/test/*.test.mjs    71 tests
+mvn -f locations/pom.xml test          66 tests
+cd frontend && npm test                36 tests
+node --test scripts/test/*.test.mjs    88 tests
 ```
 
 Les tests des services ne demandent ni réseau ni base externe.
@@ -279,6 +295,21 @@ Les deux services dorsaux doivent écouter **avant** que la page ne charge.
 L'interface distingue et affiche trois catégories d'échec : `injoignable` (personne n'a répondu), `refus-du-service` (le service a
 répondu, et il a dit non) et `inattendu`.
 La première se corrige en démarrant le service ; la deuxième se lit dans le message.
+`injoignable` peut aussi venir du CORS : si le service des locations n'autorise pas l'en-tête `traceparent`, le navigateur refuse d'envoyer la requête (la console le dit : « blocked by CORS policy »).
+L'autorisation est dans `ConfigurationCors` du service des locations.
+
+### Deux traces au lieu d'une, et aucune erreur
+Le geste du navigateur et la requête reçue par les locations sont dans deux traces différentes.
+Trois causes possibles, à chercher dans l'onglet réseau du navigateur :
+
+1. **aucun span de requête côté navigateur, aucun `traceparent`** : le transport n'est pas celui qui est instrumenté. Le frontal doit garder `provideHttpClient(withFetch())` (`app.config.ts`) ; sans `withFetch()`, Angular passe par XHR.
+2. **un span de requête côté navigateur, mais pas d'en-tête `traceparent`** : l'instrumentation ne propage pas vers une autre origine sans autorisation. L'adresse des locations doit figurer dans `propagateTraceHeaderCorsUrls` (`telemetry-bootstrap.ts`).
+3. **l'en-tête est présent, mais la requête est bloquée** : le contrôle préalable des locations n'admet pas `traceparent` (voir la section précédente).
+
+Si la première requête d'un geste est dans la trace mais pas les suivantes, le contexte du geste a été perdu après un `await` : chaque requête doit partir dans `geste.dans(...)` (`parc-store.ts`).
+
+### Le navigateur n'exporte rien
+Le Collector doit tourner et publier le port 4318, et répondre au contrôle préalable de l'origine `http://localhost:4200` (bloc `cors` de `observabilite/otel-collector-config.yaml`).
 
 ---
 
