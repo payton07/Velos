@@ -14,7 +14,13 @@ export interface ConfigurationApplication {
   /** Origine du service des locations (le seul service que l'on appelle). */
   readonly urlLocations: string;
 
-  /** Identité de cette application. */
+  /**
+   * Où le navigateur exporte ses traces : le récepteur OTLP/HTTP du Collector
+   * (étape B3), jamais Jaeger directement.
+   */
+  readonly urlCollecteur: string;
+
+  /** Identité de cette application, et son nom de service dans les traces. */
   readonly nomService: string;
 
   readonly versionService: string;
@@ -27,6 +33,7 @@ export const CONFIGURATION = new InjectionToken<ConfigurationApplication>(
 export function configurationParDefaut(): ConfigurationApplication {
   return {
     urlLocations: 'http://localhost:8080',
+    urlCollecteur: 'http://localhost:4318/v1/traces',
     nomService: 'velos-frontend',
     versionService: '1.0.0',
   };

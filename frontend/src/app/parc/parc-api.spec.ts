@@ -32,6 +32,7 @@ describe('ParcApi', () => {
           provide: CONFIGURATION,
           useValue: {
             urlLocations: DORSAL,
+            urlCollecteur: 'http://localhost:4318/v1/traces',
             nomService: 'velos-frontend',
             versionService: 'test',
           },

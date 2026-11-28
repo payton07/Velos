@@ -7,7 +7,14 @@
  */
 import { HttpErrorResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
-import { of, throwError } from 'rxjs';
+import { context, trace } from '@opentelemetry/api';
+import {
+  BasicTracerProvider,
+  InMemorySpanExporter,
+  SimpleSpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import { StackContextManager } from '@opentelemetry/sdk-trace-web';
+import { Observable, of, throwError } from 'rxjs';
 
 import { Champs, Journal } from '../core/observability/journal';
 import { MOT_DE_PASSE, ABONNE, ParcApi } from './parc-api';
@@ -309,5 +316,57 @@ describe('ParcStore, journal des gestes', () => {
     expect(tout).not.toContain(MOT_DE_PASSE);
     expect(tout).not.toContain(ABONNE);
     expect(tout).not.toContain('incorrect');
+  });
+});
+
+/**
+ * Les requêtes d'un geste rattachées à son span (étape B3).
+ *
+ * <p>Le double de l'API crée un span « requête » au moment de la souscription, comme
+ * l'instrumentation de <code>fetch</code> quand Angular appelle <code>fetch</code>.
+ * Le gestionnaire de contexte est celui du navigateur.</p>
+ */
+describe('ParcStore, requêtes enfants du geste', () => {
+  let exportateur: InMemorySpanExporter;
+
+  beforeEach(() => {
+    exportateur = new InMemorySpanExporter();
+    trace.setGlobalTracerProvider(
+      new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exportateur)] }),
+    );
+    context.setGlobalContextManager(new StackContextManager().enable());
+  });
+
+  afterEach(() => {
+    trace.disable();
+    context.disable();
+  });
+
+  /** Une réponse dont la souscription ouvre et ferme un span nommé d'après la requête. */
+  function requete<T>(nom: string, valeur: T): Observable<T> {
+    return new Observable<T>((abonne) => {
+      trace.getTracer('requetes').startSpan(nom).end();
+      abonne.next(valeur);
+      abonne.complete();
+    });
+  }
+
+  it('les trois requêtes de louer, avant et après les await, sont enfants de geste.louer', async () => {
+    const store = configurer({
+      ouvrir: () => requete('POST /locations', EN_COURS),
+      stations: () => requete('GET /stations', STATIONS),
+      locations: () => requete('GET /locations', [EN_COURS]),
+    });
+
+    await store.louer('ST-COMEDIE');
+
+    const spans = exportateur.getFinishedSpans();
+    const geste = spans.find((s) => s.name === 'geste.louer')!;
+    const requetes = spans.filter((s) => s !== geste);
+    expect(requetes.map((s) => s.name)).toEqual(['POST /locations', 'GET /stations', 'GET /locations']);
+    for (const s of requetes) {
+      expect(s.spanContext().traceId).toBe(geste.spanContext().traceId);
+      expect(s.parentSpanContext?.spanId).toBe(geste.spanContext().spanId);
+    }
   });
 });

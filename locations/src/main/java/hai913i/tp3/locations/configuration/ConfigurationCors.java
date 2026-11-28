@@ -11,6 +11,13 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  *
  * <p>La liste des en-têtes autorisés ne doit contenir que les origines
  * dont l'application fonctionnelle a besoin.</p>
+ *
+ * <p>Étape B3 : le navigateur ajoute l'en-tête <code>traceparent</code> à chaque
+ * requête, pour que la trace du clic continue dans ce service. Il demande d'abord
+ * la permission au contrôle préalable ; sans <code>traceparent</code> dans la
+ * liste, Spring refuse ce contrôle (403) et la requête n'est pas envoyée. On
+ * n'ajoute que lui : le navigateur n'envoie ni <code>tracestate</code>, ni
+ * <code>baggage</code>.</p>
  */
 @Configuration
 public class ConfigurationCors implements WebMvcConfigurer {
@@ -26,6 +33,6 @@ public class ConfigurationCors implements WebMvcConfigurer {
         registre.addMapping("/**")
                 .allowedOrigins(origineFrontale)
                 .allowedMethods("GET", "POST")
-                .allowedHeaders("Content-Type");
+                .allowedHeaders("Content-Type", "traceparent");
     }
 }

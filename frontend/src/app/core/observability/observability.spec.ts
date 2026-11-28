@@ -8,13 +8,14 @@
  */
 import { HttpErrorResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
-import { SpanStatusCode, trace } from '@opentelemetry/api';
+import { context, SpanStatusCode, trace } from '@opentelemetry/api';
 import {
   BasicTracerProvider,
   InMemorySpanExporter,
   ReadableSpan,
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import { StackContextManager } from '@opentelemetry/sdk-trace-web';
 import { of, throwError } from 'rxjs';
 
 import { ABONNE, MOT_DE_PASSE, ParcApi } from '../../parc/parc-api';
@@ -198,5 +199,62 @@ describe('Observability, un span par geste', () => {
 
     expect(traceId).toBe(spans()[0].spanContext().traceId);
     expect(traceId).toMatch(/^[0-9a-f]{32}$/);
+  });
+});
+
+/**
+ * Le contexte du geste après un <code>await</code> (étape B3).
+ *
+ * <p>On installe le gestionnaire de contexte que <code>WebTracerProvider.register()</code>
+ * installe dans le navigateur, puis on le retire. Les spans « requête » sont créés
+ * directement par le test, comme l'instrumentation de <code>fetch</code> le fait au
+ * moment de l'appel.</p>
+ */
+describe('Observability, contexte du geste après un await', () => {
+  let exportateur: InMemorySpanExporter;
+
+  beforeEach(() => {
+    exportateur = new InMemorySpanExporter();
+    trace.setGlobalTracerProvider(
+      new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exportateur)] }),
+    );
+    context.setGlobalContextManager(new StackContextManager().enable());
+  });
+
+  afterEach(() => {
+    trace.disable();
+    context.disable();
+  });
+
+  it('sans dans(), une requête après un await perd le geste ; avec dans(), elle le garde', async () => {
+    const observability = TestBed.inject(Observability);
+    const requetes = trace.getTracer('essai');
+
+    await observability.avecSpan('geste.louer', async (geste) => {
+      requetes.startSpan('avant').end();
+      await Promise.resolve();
+      requetes.startSpan('apres_sans_dans').end();
+      geste.dans(() => requetes.startSpan('apres_dans').end());
+    });
+
+    const spans = exportateur.getFinishedSpans();
+    const geste = spans.find((s) => s.name === 'geste.louer')!;
+    const parent = (nom: string) => spans.find((s) => s.name === nom)!.parentSpanContext?.spanId;
+    expect(parent('avant')).toBe(geste.spanContext().spanId);
+    //  Le symptôme de B2 : la requête ouvrirait une autre trace.
+    expect(parent('apres_sans_dans')).toBeUndefined();
+    expect(parent('apres_dans')).toBe(geste.spanContext().spanId);
+  });
+
+  it('dans() rend la valeur de f, et le geste ne reste pas courant après', async () => {
+    const observability = TestBed.inject(Observability);
+
+    const valeur = await observability.avecSpan('geste.essai', async (geste) => {
+      await Promise.resolve();
+      return geste.dans(() => trace.getActiveSpan()?.spanContext().traceId);
+    });
+
+    expect(valeur).toBe(exportateur.getFinishedSpans()[0].spanContext().traceId);
+    expect(trace.getActiveSpan()).toBeUndefined();
   });
 });

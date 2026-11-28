@@ -18,12 +18,18 @@
  * <p>Traces (étape B2, même ligne de la grille) : chaque geste ouvre un span
  * <code>geste.&lt;nom&gt;</code> qui couvre toutes ses requêtes. En échec, il passe
  * en ERROR et porte les mêmes catégories que <code>geste.echec</code>.</p>
+ *
+ * <p>Propagation (étape B3) : chaque requête est lancée dans le contexte du geste
+ * ({@link GesteEnCours#dans}), y compris après un <code>await</code>. Son span
+ * <code>fetch</code> a donc le geste pour parent, et l'en-tête
+ * <code>traceparent</code> qu'elle envoie porte la trace du geste jusqu'aux
+ * services.</p>
  */
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { firstValueFrom, Observable } from 'rxjs';
 
 import { Champs, Journal } from '../core/observability/journal';
-import { Observability } from '../core/observability/observability';
+import { GesteEnCours, Observability } from '../core/observability/observability';
 import { Echec, echecDepuis } from './parc-errors';
 import { ParcApi } from './parc-api';
 import { Location, Rapport, Station } from './parc-models';
@@ -62,9 +68,9 @@ export class ParcStore {
 
   /** Charge les stations, puis les locations (l'état initial de la page). */
   rafraichir(): Promise<void> {
-    return this.geste('rafraichir', async () => {
-      const stations = await this.appeler(this.api.stations());
-      const locations = await this.appeler(this.api.locations());
+    return this.geste('rafraichir', async (geste) => {
+      const stations = await this.appeler(geste, this.api.stations());
+      const locations = await this.appeler(geste, this.api.locations());
       this._stations.set(stations);
       this._locations.set(locations);
       const louables = stations.filter((s) => s.louable).length;
@@ -73,17 +79,17 @@ export class ParcStore {
   }
 
   louer(codeStation: string): Promise<void> {
-    return this.geste('louer', async () => {
-      const location = await this.appeler(this.api.ouvrir(codeStation));
-      await this.recharger();
+    return this.geste('louer', async (geste) => {
+      const location = await this.appeler(geste, this.api.ouvrir(codeStation));
+      await this.recharger(geste);
       return `location ${location.reference} ouverte : vélo ${location.identifiantVelo}`;
     });
   }
 
   rendre(reference: string, codeStation: string): Promise<void> {
-    return this.geste('rendre', async () => {
-      const location = await this.appeler(this.api.restituer(reference, codeStation));
-      await this.recharger();
+    return this.geste('rendre', async (geste) => {
+      const location = await this.appeler(geste, this.api.restituer(reference, codeStation));
+      await this.recharger(geste);
       return (
         `location ${location.reference} clôturée : ${location.dureeMinutes} min, ` +
         `${location.montant} €`
@@ -93,8 +99,8 @@ export class ParcStore {
 
   /** Le geste long. */
   voirRapport(reference: string): Promise<void> {
-    return this.geste('voir_rapport', async () => {
-      const rapport = await this.appeler(this.api.rapport(reference));
+    return this.geste('voir_rapport', async (geste) => {
+      const rapport = await this.appeler(geste, this.api.rapport(reference));
       this._rapport.set(rapport);
       return `rapport de ${rapport.reference} établi`;
     });
@@ -109,13 +115,16 @@ export class ParcStore {
    * <p>Le geste entier se déroule dans son span : le travail, le journal et l'échec.
    * Le nom du span vient du geste, jamais de la route appelée.</p>
    */
-  private async geste(nom: NomGeste, travail: () => Promise<string>): Promise<void> {
+  private async geste(
+    nom: NomGeste,
+    travail: (geste: GesteEnCours) => Promise<string>,
+  ): Promise<void> {
     this._enCours.set(true);
     this._resultat.set({ etat: 'vide' });
     const debut = performance.now();
     await this.observability.avecSpan(`geste.${nom}`, async (geste) => {
       try {
-        this._resultat.set({ etat: 'succes', message: await travail() });
+        this._resultat.set({ etat: 'succes', message: await travail(geste) });
         this.journal.info('geste.termine', {
           'geste.nom': nom,
           'geste.duree_ms': Math.round(performance.now() - debut),
@@ -139,12 +148,18 @@ export class ParcStore {
   }
 
   /** Recharge stations et locations après un geste qui les modifie. */
-  private async recharger(): Promise<void> {
-    this._stations.set(await this.appeler(this.api.stations()));
-    this._locations.set(await this.appeler(this.api.locations()));
+  private async recharger(geste: GesteEnCours): Promise<void> {
+    this._stations.set(await this.appeler(geste, this.api.stations()));
+    this._locations.set(await this.appeler(geste, this.api.locations()));
   }
 
-  private appeler<T>(source: Observable<T>): Promise<T> {
-    return firstValueFrom(source);
+  /**
+   * Envoie une requête dans le contexte du geste. Avec <code>withFetch()</code>,
+   * Angular appelle <code>fetch</code> au moment de la souscription, sans attente
+   * intermédiaire : il suffit donc que la souscription ait lieu dans
+   * <code>geste.dans</code>.
+   */
+  private appeler<T>(geste: GesteEnCours, source: Observable<T>): Promise<T> {
+    return geste.dans(() => firstValueFrom(source));
   }
 }
