@@ -1,5 +1,5 @@
 /**
- * Tests du contrôle des traces (points de contrôle B1 et B2), sur des réponses de
+ * Tests du contrôle des traces (points de contrôle B1, B2 et B3), sur des réponses de
  * l'API v3 de Jaeger écrites à la main au format OTLP JSON : ni Jaeger ni les
  * services n'ont besoin de tourner.
  */
@@ -7,18 +7,24 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  GESTES_B3,
   OPERATION_RESTITUTION,
+  SERVICE_FRONTAL,
   SPANS_MINIMUM,
   TRACERS_ATTENDUS,
   NOM_METIER,
   aplatir,
+  chaineB3,
   controler,
   controlerB2,
+  controlerB3,
   dedoublonner,
   inventaire,
   parTrace,
   raccourcir,
   resumerTraces,
+  traceDeBoutEnBout,
+  gestesCoupes,
   traceRestitution,
 } from '../controler-traces.mjs';
 
@@ -246,7 +252,7 @@ test('controler : le service parc absent de Jaeger et de la trace fait échouer'
   const spans = aplatir(lot(restitution('t1', { sansParc: true })));
   const r = echecs(controler({ services: ['locations'], spans }));
   assert.ok(r.includes('Jaeger connaît le service « parc »'));
-  assert.ok(r.includes('restitution : deux services traversés'));
+  assert.ok(r.includes('restitution : locations et parc traversés'));
 });
 
 test('controler : aucune trace de restitution donne des échecs, sans exception', () => {
@@ -458,4 +464,165 @@ test('NOM_METIER : des noms métier, jamais une route ni une majuscule', () => {
   for (const nom of ['POST /locations', 'geste', 'Location.ouverture', 'location.L-0001', 'location.ouverture/']) {
     assert.doesNotMatch(nom, NOM_METIER);
   }
+});
+
+//  controler, règle de B1 corrigée en B3
+
+const FRONTAL = 'hai913i.tp3.frontal';
+const FETCH = '@opentelemetry/browser-instrumentation/fetch';
+
+test('controler : une restitution partie du navigateur, sur trois services, passe les contrôles B1', () => {
+  const groupes = restitution('t1', { parentNavigateur: true });
+  groupes.push({ service: SERVICE_FRONTAL, tracer: FETCH, spans: [
+    span({ trace: 't1', id: 'navigateur-1', nom: 'POST', genre: 3, debut: -1 }),
+  ] });
+  const spans = aplatir(lot(groupes));
+  assert.deepEqual(echecs(controler({ services: [...SERVICES, SERVICE_FRONTAL], spans })), []);
+});
+
+//  controlerB3
+
+/**
+ * Une trace de bout en bout réduite qui passe les six contrôles B3 : le geste, ses
+ * trois requêtes, l'ouverture dans les locations, le retrait dans le parc et une
+ * requête SQL. Chaque option casse un contrôle.
+ */
+function fenetreB3({
+  trace = 'b3',
+  debut = 0,
+  nomGeste = 'geste.louer',
+  gesteSeul = false,
+  clientSansParent = false,
+  sansJdbc = false,
+  parcSousInterne = false,
+  rechargementHorsGeste = false,
+} = {}) {
+  const groupes = [];
+  const ajouter = (service, tracer, s) => {
+    let g = groupes.find((x) => x.service === service && x.tracer === tracer);
+    if (!g) groupes.push((g = { service, tracer, spans: [] }));
+    g.spans.push(s);
+  };
+  const id = (n) => `${trace}-${n}`;
+  ajouter(SERVICE_FRONTAL, FRONTAL, span({ trace, id: id('g'), nom: nomGeste, debut, duree: 60 }));
+  if (gesteSeul) return groupes;
+
+  //  Le POST du geste, jusqu'au SQL du parc.
+  ajouter(SERVICE_FRONTAL, FETCH, span({
+    trace, id: id('c1'), parent: clientSansParent ? undefined : id('g'), nom: 'POST', genre: 3, debut: debut + 1,
+  }));
+  ajouter('locations', TOMCAT, span({ trace, id: id('s1'), parent: id('c1'), nom: 'POST /locations', genre: 2, debut: debut + 2 }));
+  ajouter('locations', LOCATIONS, span({ trace, id: id('m1'), parent: id('s1'), nom: 'location.ouverture', debut: debut + 3 }));
+  ajouter('locations', HTTP_CLIENT, span({ trace, id: id('c2'), parent: id('m1'), nom: 'POST', genre: 3, debut: debut + 4 }));
+  ajouter('parc', TOMCAT, span({
+    trace, id: id('s2'), parent: parcSousInterne ? id('m1') : id('c2'), nom: 'POST /stations/{code}/retrait', genre: 2, debut: debut + 5,
+  }));
+  ajouter('parc', HIBERNATE, span({ trace, id: id('h1'), parent: id('s2'), nom: 'Session.find hai913i.tp3.parc.domaine.Station', debut: debut + 6 }));
+  if (!sansJdbc) {
+    ajouter('parc', JDBC, span({ trace, id: id('q1'), parent: id('h1'), nom: 'SELECT parc.station', genre: 3, debut: debut + 7 }));
+  }
+
+  //  Les deux GET du rechargement, après les await du geste.
+  const autre = rechargementHorsGeste ? `${trace}-perdue` : trace;
+  ajouter(SERVICE_FRONTAL, FETCH, span({
+    trace: autre, id: id('c3'), parent: rechargementHorsGeste ? undefined : id('g'), nom: 'GET', genre: 3, debut: debut + 10,
+  }));
+  ajouter('locations', TOMCAT, span({ trace: autre, id: id('s3'), parent: id('c3'), nom: 'GET /stations', genre: 2, debut: debut + 11 }));
+  ajouter(SERVICE_FRONTAL, FETCH, span({ trace, id: id('c4'), parent: id('g'), nom: 'GET', genre: 3, debut: debut + 20 }));
+  ajouter('locations', TOMCAT, span({ trace, id: id('s4'), parent: id('c4'), nom: 'GET /locations', genre: 2, debut: debut + 21 }));
+  return groupes;
+}
+
+const SERVICES_B3 = ['locations', 'parc', SERVICE_FRONTAL];
+const LIBELLES_B3 = controlerB3({ services: SERVICES_B3, spans: aplatir(lot(fenetreB3())) }).map((r) => r.libelle);
+const echecB3 = (options, services = SERVICES_B3) =>
+  echecs(controlerB3({ services, spans: aplatir(lot(fenetreB3(options))) }));
+
+test('controlerB3 : la trace réduite passe les six contrôles', () => {
+  const r = controlerB3({ services: SERVICES_B3, spans: aplatir(lot(fenetreB3())) });
+  assert.equal(r.length, 6);
+  assert.deepEqual(echecs(r), []);
+  assert.equal(r[1].obtenu, 'b3');
+});
+
+test('controlerB3 : contrôle 1, le frontal inconnu de Jaeger', () => {
+  assert.deepEqual(echecB3({}, ['locations', 'parc']), [LIBELLES_B3[0]]);
+});
+
+test('controlerB3 : un geste seul, sans requête propagée, fait échouer les cinq autres sans exception', () => {
+  const r = controlerB3({ services: SERVICES_B3, spans: aplatir(lot(fenetreB3({ gesteSeul: true }))) });
+  assert.deepEqual(echecs(r), LIBELLES_B3.slice(1));
+  assert.equal(r[1].obtenu, 'aucune');
+  assert.equal(r[2].obtenu, 'aucune trace de bout en bout');
+});
+
+test('controlerB3 : scénarios Node seuls, sans service du frontal ni geste, les six échouent', () => {
+  const r = controlerB3({ services: ['locations', 'parc'], spans: aplatir(lot(restitution('t1'))) });
+  assert.equal(echecs(r).length, 6);
+});
+
+test('controlerB3 : contrôles 3 et 6, une requête du navigateur sans parent', () => {
+  assert.deepEqual(echecB3({ clientSansParent: true }), [LIBELLES_B3[2], LIBELLES_B3[5]]);
+});
+
+test('controlerB3 : contrôle 4, un SERVER du parc sous un span interne', () => {
+  assert.deepEqual(echecB3({ parcSousInterne: true }), [LIBELLES_B3[3]]);
+});
+
+test('controlerB3 : contrôle 5, pas de requête SQL', () => {
+  assert.deepEqual(echecB3({ sansJdbc: true }), [LIBELLES_B3[4]]);
+});
+
+test('controlerB3 : contrôle 6, une requête du rechargement partie sur une autre trace', () => {
+  const r = controlerB3({ services: SERVICES_B3, spans: aplatir(lot(fenetreB3({ rechargementHorsGeste: true }))) });
+  assert.deepEqual(echecs(r), [LIBELLES_B3[5]]);
+  assert.equal(r[5].obtenu, '2 requête(s) sur au moins 3 attendues, dont 0 hors du geste');
+});
+
+test('traceDeBoutEnBout : prend le geste le plus récent qui traverse les trois services', () => {
+  const spans = aplatir([
+    lot(fenetreB3({ trace: 'ancienne', debut: 0, nomGeste: 'geste.rendre' })),
+    lot(fenetreB3({ trace: 'recente', debut: 1000 })),
+    lot(fenetreB3({ trace: 'cassee', debut: 2000, gesteSeul: true })),
+  ]);
+  const t = traceDeBoutEnBout(spans);
+  assert.equal(t.geste.traceId, 'recente');
+  assert.ok(t.spans.every((s) => s.traceId === 'recente'));
+});
+
+test('gestesCoupes : signale le geste plus récent dont la propagation est cassée, pas les anciens', () => {
+  const spans = aplatir([
+    lot(fenetreB3({ trace: 'ancienne-cassee', debut: 0, gesteSeul: true })),
+    lot(fenetreB3({ trace: 'recente', debut: 1000 })),
+    lot(fenetreB3({ trace: 'cassee', debut: 2000, gesteSeul: true })),
+  ]);
+  const bout = traceDeBoutEnBout(spans);
+  assert.deepEqual(gestesCoupes(spans, bout).map((g) => g.traceId), ['cassee']);
+  assert.deepEqual(gestesCoupes(aplatir(lot(fenetreB3())), traceDeBoutEnBout(aplatir(lot(fenetreB3())))), []);
+});
+
+test('traceDeBoutEnBout : seuls louer et rendre comptent, rafraichir et voir_rapport ne vont pas au SQL du parc', () => {
+  assert.deepEqual(GESTES_B3, ['geste.louer', 'geste.rendre']);
+  assert.equal(traceDeBoutEnBout(aplatir(lot(fenetreB3({ nomGeste: 'geste.rafraichir' })))), null);
+});
+
+test('chaineB3 : du geste au SQL, en passant les deux frontières', () => {
+  const chaine = chaineB3(traceDeBoutEnBout(aplatir(lot(fenetreB3()))));
+  assert.deepEqual(chaine.map((s) => s.spanId), ['b3-g', 'b3-c1', 'b3-s1', 'b3-m1', 'b3-c2', 'b3-s2', 'b3-h1', 'b3-q1']);
+  assert.deepEqual(chaine.map((s) => s.service), [
+    SERVICE_FRONTAL, SERVICE_FRONTAL, 'locations', 'locations', 'locations', 'parc', 'parc', 'parc',
+  ]);
+  //  Chaque span a pour parent le précédent.
+  for (let i = 1; i < chaine.length; i++) assert.equal(chaine[i].parentSpanId, chaine[i - 1].spanId);
+});
+
+test('chaineB3 : sans requête SQL, la chaîne est vide', () => {
+  assert.deepEqual(chaineB3(traceDeBoutEnBout(aplatir(lot(fenetreB3({ sansJdbc: true }))))), []);
+});
+
+test('resumerTraces : une trace partie du navigateur commence par le nom du geste', () => {
+  const { scenarios } = resumerTraces(aplatir(lot(fenetreB3())));
+  assert.equal(scenarios.length, 1);
+  assert.equal(scenarios[0].operation, 'geste.louer > locations POST /locations');
+  assert.equal(scenarios[0].services, 3);
 });

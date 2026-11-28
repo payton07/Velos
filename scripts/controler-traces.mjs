@@ -1,5 +1,5 @@
 /**
- * Contrôle de bout en bout des traces (points de contrôle B1 et B2).
+ * Contrôle de bout en bout des traces (points de contrôle B1, B2 et B3).
  *
  * <p>Procédure, depuis la racine (détaillée dans le README) :</p>
  *
@@ -7,11 +7,13 @@
  *     node scripts/demarrer.mjs parc --agent        (terminal 1)
  *     node scripts/demarrer.mjs locations --agent   (terminal 2)
  *     node resources/scenarios.mjs
+ *     cd frontend && npm start                      (terminal 3)
+ *     dans http://localhost:4200 : « Louer » sur une station, puis « Rendre »
  *     node scripts/controler-traces.mjs [--jaeger http://localhost:16686]
  *
  * <p>Il interroge l'API v3 de Jaeger sur la dernière heure et vérifie que les
  * deux services y sont connus sous nos noms, et que la restitution donne une
- * trace d'au moins 25 spans, sur deux services, avec les tracers du conteneur
+ * trace d'au moins 25 spans, qui traverse locations et parc, avec les tracers du conteneur
  * web, du client HTTP, de Spring Data, d'Hibernate et de JDBC. Il imprime
  * ensuite l'inventaire des spans et le nombre de spans de chaque trace de
  * scénario.</p>
@@ -19,6 +21,13 @@
  * <p>Étape B2 : il vérifie en plus nos spans manuels (consolidation de l'indice,
  * ouverture, restitution, vérification de l'abonné), leur parent, leurs attributs,
  * leurs statuts d'échec, leurs noms, et l'événement de refus du parc.</p>
+ *
+ * <p>Étape B3 : il cherche la trace d'un geste « louer » ou « rendre » fait dans
+ * le navigateur et vérifie qu'elle descend, sous un seul TraceId, du clic jusqu'à
+ * une requête SQL du parc, à travers les trois services. Il imprime la chaîne des
+ * spans de cette trace, avec leurs identifiants, aux deux frontières de processus.
+ * Les scénarios Node ne passent pas par le navigateur : sans un vrai geste dans la
+ * page, ces contrôles échouent, et le script dit quoi faire.</p>
  *
  * <p>Code de sortie : 0 si tout est conforme, 1 si un contrôle échoue,
  * 2 si Jaeger ne répond pas.</p>
@@ -104,7 +113,7 @@ export function aplatir(reponseJaeger) {
   return spans;
 }
 
-/** Retire les doublons : une même trace revient en interrogeant chacun des deux services. */
+/** Retire les doublons : une même trace revient en interrogeant chacun des services. */
 export function dedoublonner(spans) {
   const vus = new Map();
   for (const s of spans) vus.set(`${s.traceId}/${s.spanId}`, s);
@@ -126,7 +135,7 @@ export function parTrace(spans) {
  *
  * <p>On cherche le span SERVER de locations nommé
  * `POST /locations/{reference}/restitution`, qu'il soit la racine ou non :
- * quand le navigateur émettra ses propres spans (B3), il aura un parent.</p>
+ * depuis B3, quand la restitution part du navigateur, il a un parent.</p>
  *
  * @return les spans de cette trace, ou [] s'il n'y en a pas
  */
@@ -157,7 +166,13 @@ export function controler({ services, spans }) {
   verifier('une trace de restitution existe', trace.length > 0, trace.length ? trace[0].traceId : 'aucune');
   verifier(`restitution : au moins ${SPANS_MINIMUM} spans`, trace.length >= SPANS_MINIMUM, trace.length);
   const servicesTrace = [...new Set(trace.map((s) => s.service))].sort();
-  verifier('restitution : deux services traversés', servicesTrace.length === 2, servicesTrace.join(', ') || 'aucun');
+  //  Depuis B3, une restitution faite dans le navigateur traverse aussi le frontal :
+  //  on exige les deux services dorsaux, sans interdire le troisième.
+  verifier(
+    'restitution : locations et parc traversés',
+    servicesTrace.includes('locations') && servicesTrace.includes('parc'),
+    servicesTrace.join(', ') || 'aucun',
+  );
   const tracers = new Set(trace.map((s) => s.tracer));
   for (const t of TRACERS_ATTENDUS) {
     verifier(`restitution : tracer ${t}`, tracers.has(t), [...tracers].join(', ') || 'aucun');
@@ -258,6 +273,144 @@ export function controlerB2(spans) {
   return resultats;
 }
 
+/** Le nom de service du frontal dans Jaeger (configuration.ts du frontal). */
+export const SERVICE_FRONTAL = 'velos-frontend';
+
+/** Les gestes dont la trace doit descendre jusqu'au SQL du parc : ils appellent le parc. */
+export const GESTES_B3 = ['geste.louer', 'geste.rendre'];
+
+/** Le tracer des requêtes SQL, côté agent. */
+const TRACER_JDBC = 'io.opentelemetry.jdbc';
+
+/**
+ * La trace de bout en bout la plus récente : celle d'un geste « louer » ou
+ * « rendre » du navigateur, racine de sa trace, qui traverse les trois services.
+ *
+ * @return { geste, spans } (spans : toute la trace), ou null s'il n'y en a pas
+ */
+export function traceDeBoutEnBout(spans) {
+  const gestes = spans
+    .filter((s) => s.service === SERVICE_FRONTAL && GESTES_B3.includes(s.nom) && !s.parentSpanId)
+    .sort((a, b) => b.debut - a.debut);
+  for (const geste of gestes) {
+    const lot = spans.filter((s) => s.traceId === geste.traceId);
+    const services = new Set(lot.map((s) => s.service));
+    if (services.has(SERVICE_FRONTAL) && services.has('locations') && services.has('parc')) {
+      return { geste, spans: lot };
+    }
+  }
+  return null;
+}
+
+/**
+ * Les gestes louer ou rendre plus récents que la trace retenue, dont la trace
+ * ne traverse pas les trois services : une propagation cassée depuis le dernier
+ * geste réussi. Le contrôle ne les fait pas échouer, mais on les signale.
+ *
+ * @param bout la trace rendue par traceDeBoutEnBout, ou null
+ * @return les spans de ces gestes, du plus récent au plus ancien
+ */
+export function gestesCoupes(spans, bout) {
+  const depuis = bout ? bout.geste.debut : -Infinity;
+  return spans
+    .filter((s) => s.service === SERVICE_FRONTAL && GESTES_B3.includes(s.nom) && !s.parentSpanId)
+    .filter((g) => g.debut > depuis)
+    .filter((g) => {
+      const services = new Set(spans.filter((s) => s.traceId === g.traceId).map((s) => s.service));
+      return !(services.has('locations') && services.has('parc'));
+    })
+    .sort((a, b) => b.debut - a.debut);
+}
+
+/** Les liens d'une trace : le parent d'un span, cherché par son identifiant. */
+function liens(lot) {
+  const parId = new Map(lot.map((s) => [s.spanId, s]));
+  return (s) => (s?.parentSpanId ? parId.get(s.parentSpanId) : undefined);
+}
+
+/** Le premier span SERVER de locations dans la trace : l'entrée dans le service dorsal. */
+function entreeLocations(lot) {
+  return lot.filter((s) => s.service === 'locations' && s.genre === 'SERVER').sort((a, b) => a.debut - b.debut)[0];
+}
+
+/**
+ * La chaîne des spans d'une trace de bout en bout, du geste jusqu'à la première
+ * requête SQL du parc qui descend de l'entrée dans les locations.
+ *
+ * @return les spans de la racine à la requête SQL, ou [] si la chaîne est rompue
+ */
+export function chaineB3({ spans: lot }) {
+  const parent = liens(lot);
+  const entree = entreeLocations(lot);
+  if (!entree) return [];
+  const remonter = (s) => {
+    const chemin = [];
+    for (let courant = s; courant; courant = parent(courant)) chemin.unshift(courant);
+    return chemin;
+  };
+  const sql = lot
+    .filter((s) => s.service === 'parc' && s.tracer === TRACER_JDBC)
+    .sort((a, b) => a.debut - b.debut)
+    .map(remonter)
+    .find((chemin) => chemin.includes(entree) && !chemin[0].parentSpanId);
+  return sql ?? [];
+}
+
+/**
+ * Compare la trace de bout en bout au point de contrôle B3.
+ *
+ * <p>Les six contrôles sont toujours rendus, même sans trace : sans geste fait
+ * dans le navigateur, ils échouent tous sauf, éventuellement, le premier.</p>
+ *
+ * @param services la liste rendue par /api/v3/services
+ * @param spans tous les spans aplatis (et dédoublonnés) de la fenêtre
+ * @return la liste des six contrôles, chacun { libelle, ok, obtenu }
+ */
+export function controlerB3({ services, spans }) {
+  const resultats = [];
+  const verifier = (libelle, ok, obtenu) => resultats.push({ libelle, ok, obtenu });
+  const sansTrace = 'aucune trace de bout en bout';
+
+  //  1. Le frontal exporte sous son propre nom.
+  verifier(`B3 : Jaeger connaît le service « ${SERVICE_FRONTAL} »`, services.includes(SERVICE_FRONTAL),
+    services.join(', ') || 'aucun');
+
+  //  2. Un seul TraceId du clic au parc.
+  const trace = traceDeBoutEnBout(spans);
+  verifier('B3 : une trace partie d\'un geste louer ou rendre traverse les trois services', trace !== null,
+    trace ? trace.geste.traceId : 'aucune');
+  const lot = trace?.spans ?? [];
+  const idGeste = trace?.geste.spanId;
+  const parent = liens(lot);
+
+  //  3. Frontière 1 : le parent du premier span des locations est une requête du navigateur.
+  const entree = entreeLocations(lot);
+  const p1 = parent(entree);
+  verifier('B3 : frontière 1, le premier SERVER de locations a pour parent un CLIENT du geste',
+    p1?.service === SERVICE_FRONTAL && p1.genre === 'CLIENT' && p1.parentSpanId === idGeste,
+    !trace ? sansTrace : p1 ? `${p1.service} ${p1.genre} ${p1.nom}` : `parent ${entree?.parentSpanId ?? 'absent'} hors de la trace`);
+
+  //  4. Frontière 2 : un span du parc a pour parent une requête des locations.
+  const serveursParc = lot.filter((s) => s.service === 'parc' && s.genre === 'SERVER');
+  verifier('B3 : frontière 2, un SERVER du parc a pour parent un CLIENT de locations',
+    serveursParc.some((s) => parent(s)?.service === 'locations' && parent(s).genre === 'CLIENT'),
+    trace ? `${serveursParc.length} SERVER du parc, aucun sous un CLIENT de locations` : sansTrace);
+
+  //  5. Jusqu'au SQL.
+  const sql = lot.filter((s) => s.service === 'parc' && s.tracer === TRACER_JDBC);
+  verifier('B3 : la trace descend jusqu\'à une requête SQL du parc', sql.length > 0,
+    trace ? `${sql.length} span(s) ${TRACER_JDBC} du parc` : sansTrace);
+
+  //  6. Le contexte du geste survit aux await : toutes ses requêtes en sont les enfants.
+  //  Une requête qui l'a perdu ouvre une autre trace : elle manque alors au compte.
+  const requetes = lot.filter((s) => s.service === SERVICE_FRONTAL && s.genre === 'CLIENT');
+  const horsGeste = requetes.filter((s) => s.parentSpanId !== idGeste);
+  verifier('B3 : les requêtes du geste (au moins trois) sont toutes enfants du geste',
+    requetes.length >= 3 && horsGeste.length === 0,
+    trace ? `${requetes.length} requête(s) sur au moins 3 attendues, dont ${horsGeste.length} hors du geste` : sansTrace);
+  return resultats;
+}
+
 /** Raccourcit les noms de classes qualifiés : hai913i.tp3.parc.domaine.Velo devient Velo. */
 export const raccourcir = (nom) => nom.replace(/\b(?:[a-z_$][\w$]*\.)+([A-Z][\w$]*)/g, '$1');
 
@@ -284,7 +437,8 @@ export function inventaire(spans) {
  *
  * <p>Les traces sans span SERVER sont le bruit de démarrage (création des
  * tables, données initiales) : elles ne répondent à aucune requête et sont
- * comptées à part.</p>
+ * comptées à part. Quand la trace part d'un geste du navigateur (B3), l'opération
+ * commence par le nom du geste.</p>
  *
  * @return { scenarios: [{ traceId, operation, code, spans, services, erreurs }], bruit }
  */
@@ -298,9 +452,10 @@ export function resumerTraces(spans) {
       continue;
     }
     const entree = serveurs[0];
+    const geste = lot.find((s) => s.service === SERVICE_FRONTAL && !s.parentSpanId);
     scenarios.push({
       traceId,
-      operation: `${entree.service} ${entree.nom}`,
+      operation: `${geste ? `${geste.nom} > ` : ''}${entree.service} ${entree.nom}`,
       code: entree.attributs?.['http.response.status_code'] ?? '',
       spans: lot.length,
       services: new Set(lot.map((s) => s.service)).size,
@@ -331,7 +486,7 @@ async function principal() {
     //  on en demande donc largement plus que les sept scénarios.
     const min = new Date(Date.now() - 3600_000).toISOString();
     const max = new Date(Date.now() + 60_000).toISOString();
-    for (const nom of services.filter((s) => s === 'locations' || s === 'parc')) {
+    for (const nom of services.filter((s) => ['locations', 'parc', SERVICE_FRONTAL].includes(s))) {
       reponses.push(await lireJson(
         `${jaeger}/api/v3/traces?query.service_name=${encodeURIComponent(nom)}` +
           `&query.start_time_min=${min}&query.start_time_max=${max}&query.num_traces=500`,
@@ -347,15 +502,39 @@ async function principal() {
   const spans = dedoublonner(aplatir(reponses));
   const resultatsB1 = controler({ services, spans });
   const resultatsB2 = controlerB2(spans);
-  const resultats = [...resultatsB1, ...resultatsB2];
+  const resultatsB3 = controlerB3({ services, spans });
+  const resultats = [...resultatsB1, ...resultatsB2, ...resultatsB3];
   for (const r of resultats) {
     console.log(`  ${r.ok ? 'OK  ' : 'ECHEC'} ${r.libelle.padEnd(62)} ${r.ok ? '' : `obtenu : ${r.obtenu}`}`);
   }
 
+  const bout = traceDeBoutEnBout(spans);
+  if (bout) {
+    console.log(`\nTrace de bout en bout (B3) : ${bout.geste.traceId}, ${bout.spans.length} spans ` +
+      `(${[SERVICE_FRONTAL, 'locations', 'parc'].map((n) => `${n} ${bout.spans.filter((s) => s.service === n).length}`).join(', ')})`);
+    let precedent = null;
+    for (const s of chaineB3(bout)) {
+      const frontiere = precedent && precedent.service !== s.service ? '   <- frontière de processus' : '';
+      console.log(`  ${s.service.padEnd(14)} ${s.genre.padEnd(8)} ${s.spanId}  parent ${(s.parentSpanId ?? '-').padEnd(16)}  ` +
+        `${raccourcir(s.nom)}${frontiere}`);
+      precedent = s;
+    }
+  } else {
+    console.log('\nB3 : aucune trace partie d\'un geste du navigateur ne traverse les trois services.');
+    console.log('Les scénarios Node ne passent pas par le navigateur. Lancer le frontal (cd frontend && npm start),');
+    console.log('ouvrir http://localhost:4200, cliquer « Louer » sur une station puis « Rendre », et relancer ce contrôle.');
+  }
+  const coupes = gestesCoupes(spans, bout);
+  if (coupes.length > 0) {
+    console.log(`\nAttention : ${coupes.length} geste(s) plus récent(s) que la trace retenue ne traversent pas les trois services ` +
+      '(propagation cassée ?) :');
+    for (const g of coupes) console.log(`  ${g.nom}  ${g.traceId}`);
+  }
+
   console.log('\nInventaire (tous les spans de la dernière heure) :');
-  console.log(`  ${'service'.padEnd(10)} ${'tracer'.padEnd(36)} ${'genre'.padEnd(9)} opérations`);
+  console.log(`  ${'service'.padEnd(14)} ${'tracer'.padEnd(44)} ${'genre'.padEnd(9)} opérations`);
   for (const l of inventaire(spans)) {
-    console.log(`  ${l.service.padEnd(10)} ${l.tracer.padEnd(36)} ${l.genre.padEnd(9)} ${l.operations.join(', ')}`);
+    console.log(`  ${l.service.padEnd(14)} ${l.tracer.padEnd(44)} ${l.genre.padEnd(9)} ${l.operations.join(', ')}`);
   }
 
   const { scenarios, bruit } = resumerTraces(spans);
@@ -367,8 +546,10 @@ async function principal() {
 
   const echecs = resultats.filter((r) => !r.ok).length;
   console.log(echecs === 0
-    ? `\nOK : traces conformes aux points de contrôle B1 et B2 (${resultatsB1.length} + ${resultatsB2.length} contrôles).`
-    : `\nECHEC : ${echecs} contrôle(s). Les services ont-ils été démarrés avec --agent, et les scénarios rejoués ?`);
+    ? `\nOK : traces conformes aux points de contrôle B1, B2 et B3 ` +
+      `(${resultatsB1.length} + ${resultatsB2.length} + ${resultatsB3.length} contrôles).`
+    : `\nECHEC : ${echecs} contrôle(s). Les services ont-ils été démarrés avec --agent, les scénarios rejoués, ` +
+      'et un geste fait dans le navigateur ?');
   process.exitCode = echecs === 0 ? 0 : 1;
 }
 
