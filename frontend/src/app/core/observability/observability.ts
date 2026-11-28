@@ -7,10 +7,11 @@
  *
  * <p>Ce fichier n'importe que <code>@opentelemetry/api</code>, stable en 1.x et
  * épinglée en 1.9.1 (la 1.10.0 n'est pas acceptée par le SDK du navigateur 2.12).
- * Tant qu'aucun fournisseur n'est installé, l'API rend des spans qui n'émettent rien :
- * en B2, ces spans ne sont donc visibles que dans les tests. Le SDK, l'exportateur et
- * l'instrumentation de <code>fetch</code> arriveront en B3, dans un seul fichier, sans
- * toucher à celui-ci ni au magasin.</p>
+ * Tant qu'aucun fournisseur n'est installé, l'API rend des spans qui n'émettent rien.
+ * Depuis B3, le fournisseur, l'exportateur et l'instrumentation de <code>fetch</code>
+ * sont installés par {@link TelemetryBootstrap}, le seul fichier qui importe le SDK :
+ * les spans de geste partent alors vers le Collector, avec les spans des requêtes
+ * pour enfants.</p>
  */
 import { Injectable } from '@angular/core';
 import { context, SpanStatusCode, trace } from '@opentelemetry/api';
@@ -28,6 +29,12 @@ export interface GesteEnCours {
    * et des codes, jamais un message ni la demande envoyée.
    */
   echouer(categorie: string, champs: Champs): void;
+
+  /**
+   * Exécute f avec le span du geste pour contexte courant, même après un
+   * <code>await</code>. Une requête lancée dans f a le geste pour parent.
+   */
+  dans<T>(f: () => T): T;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -42,21 +49,25 @@ export class Observability {
    * clic. Le span couvre tout le travail, jusqu'à la fin de la promesse.</p>
    *
    * <p>Le span n'est courant que pendant la partie synchrone du travail : après le
-   * premier <code>await</code>, le gestionnaire de contexte par défaut du navigateur
-   * l'a perdu. Rattacher les requêtes suivantes au geste est l'affaire de B3, quand
-   * il y aura des spans de requête à rattacher.</p>
+   * premier <code>await</code>, le gestionnaire de contexte du navigateur
+   * (<code>StackContextManager</code>, sans zone) l'a perdu, et la requête suivante
+   * ouvrirait une nouvelle trace. On calcule donc le contexte du geste une fois, au
+   * début, et le travail le remet autour de chaque requête avec
+   * {@link GesteEnCours#dans}.</p>
    */
   async avecSpan<T>(nom: string, travail: (geste: GesteEnCours) => Promise<T>): Promise<T> {
     const span = this.tracer.startSpan(nom);
+    const contexteGeste = trace.setSpan(context.active(), span);
     const geste: GesteEnCours = {
       traceId: span.spanContext().traceId,
+      dans: (f) => context.with(contexteGeste, f),
       echouer: (categorie, champs) => {
         span.setAttributes(champs);
         span.setStatus({ code: SpanStatusCode.ERROR, message: categorie });
       },
     };
     try {
-      return await context.with(trace.setSpan(context.active(), span), () => travail(geste));
+      return await context.with(contexteGeste, () => travail(geste));
     } catch (cause) {
       //  Le magasin attrape ses propres échecs : arriver ici est inattendu. On
       //  n'enregistre pas l'exception, dont le message peut recopier une saisie.
