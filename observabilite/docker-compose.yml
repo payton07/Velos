@@ -1,4 +1,4 @@
-# Chaîne d'observabilité du projet (étape B1) : un Collector et un Jaeger.
+# Chaîne d'observabilité du projet (étapes B1 et B3) : un Collector et un Jaeger.
 #
 #     docker compose -f observabilite/docker-compose.yml up -d
 #     docker compose -f observabilite/docker-compose.yml down
@@ -8,8 +8,9 @@
 # main sur la JVM à laquelle l'agent s'attache, et on peut relancer un service
 # sans toucher à l'infrastructure.
 #
-# Topologie : JVM (agent) -> Collector:4317 -> Jaeger. Rien ne parle
-# directement à Jaeger : ses ports OTLP ne sont pas publiés sur l'hôte.
+# Topologie : JVM (agent) -> Collector:4317 -> Jaeger, et navigateur ->
+# Collector:4318 -> Jaeger. Rien ne parle directement à Jaeger : ses ports OTLP
+# ne sont pas publiés sur l'hôte.
 #
 # Versions épinglées : un « latest » rendrait l'essai irreproductible d'une
 # année sur l'autre.
@@ -27,9 +28,10 @@ services:
       - ./otel-collector-config.yaml:/etc/otel/config.yaml:ro
     ports:
       # OTLP/gRPC : c'est là que les deux agents Java exportent leurs spans.
-      # Le récepteur OTLP/HTTP (4318, avec CORS pour le navigateur) viendra
-      # en B3, quand le frontal émettra lui aussi de la télémétrie.
       - "4317:4317"
+      # OTLP/HTTP : c'est là que le navigateur exporte les siens (B3), avec un
+      # CORS limité à l'origine du frontal (otel-collector-config.yaml).
+      - "4318:4318"
     depends_on:
       - jaeger
 

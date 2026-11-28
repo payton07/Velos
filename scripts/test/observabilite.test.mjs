@@ -1,5 +1,5 @@
 /**
- * Tests de la chaîne d'observabilité (étape B1) : observabilite/docker-compose.yml
+ * Tests de la chaîne d'observabilité (étapes B1 et B3) : observabilite/docker-compose.yml
  * et observabilite/otel-collector-config.yaml.
  *
  * <p>On lit les deux fichiers comme du texte, sans bibliothèque YAML : les
@@ -85,8 +85,8 @@ test('compose : images épinglées aux versions du sujet, jamais latest', () => 
   assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'jaeger', 'image')), 'jaegertracing/jaeger:2.22.0');
 });
 
-test('compose : le Collector ne publie que 4317, Jaeger que 16686', () => {
-  assert.deepEqual(liste(bloc(COMPOSE, 'services', 'collector', 'ports')), ['4317:4317']);
+test('compose : le Collector publie 4317 (JVM) et 4318 (navigateur), Jaeger seulement 16686', () => {
+  assert.deepEqual(liste(bloc(COMPOSE, 'services', 'collector', 'ports')), ['4317:4317', '4318:4318']);
   assert.deepEqual(liste(bloc(COMPOSE, 'services', 'jaeger', 'ports')), ['16686:16686']);
 });
 
@@ -103,11 +103,22 @@ test('Collector : récepteur otlp en gRPC sur 4317', () => {
   assert.equal(valeurEnLigne(bloc(grpc, 'endpoint')), '0.0.0.0:4317');
 });
 
-test('Collector (propriété de B1, à mettre à jour en B3) : pas de récepteur HTTP ni de 4318', () => {
-  //  En B3, le navigateur exportera en OTLP/HTTP : ce test devra alors exiger
-  //  le récepteur http sur 4318 avec un CORS limité à http://localhost:4200.
-  assert.deepEqual(sousCles(bloc(COLLECTOR, 'receivers', 'otlp', 'protocols')), ['grpc']);
-  assert.ok(!COLLECTOR.join('\n').includes('4318'));
+test('Collector : deux protocoles, gRPC pour les JVM et HTTP pour le navigateur', () => {
+  assert.deepEqual(sousCles(bloc(COLLECTOR, 'receivers', 'otlp', 'protocols')).sort(), ['grpc', 'http']);
+});
+
+test('Collector : récepteur otlp en HTTP sur 4318', () => {
+  const http = bloc(COLLECTOR, 'receivers', 'otlp', 'protocols', 'http');
+  assert.ok(http, 'receivers.otlp.protocols.http doit exister');
+  assert.equal(valeurEnLigne(bloc(http, 'endpoint')), '0.0.0.0:4318');
+});
+
+test("Collector : le CORS du récepteur HTTP n'admet que l'origine du frontal, jamais *", () => {
+  const cors = bloc(COLLECTOR, 'receivers', 'otlp', 'protocols', 'http', 'cors');
+  assert.ok(cors, 'receivers.otlp.protocols.http.cors doit exister');
+  const origines = liste(bloc(cors, 'allowed_origins'));
+  assert.deepEqual(origines, ['http://localhost:4200']);
+  assert.ok(!cors.join('\n').includes('*'));
 });
 
 test('Collector : le pipeline traces va de otlp à Jaeger en passant par batch', () => {

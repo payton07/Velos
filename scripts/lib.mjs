@@ -97,7 +97,7 @@ export function optionsAgent(nom) {
     `-Dotel.service.name=${nom}`,
     //  On exporte vers le Collector, jamais directement vers Jaeger.
     //  Le protocole est écrit explicitement : l'agent 2.x exporte par défaut
-    //  en http/protobuf vers le port 4318, que le Collector n'ouvre pas en B1.
+    //  en http/protobuf vers le port 4318, que le Collector réserve au navigateur.
     '-Dotel.exporter.otlp.endpoint=http://localhost:4317',
     '-Dotel.exporter.otlp.protocol=grpc',
     //  B1 ne porte que sur les traces : les journaux sont déjà écrits en
