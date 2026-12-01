@@ -6,8 +6,11 @@
  * sur la console : <code>console.info(nom, champs)</code>, que les outils du
  * navigateur affichent comme un objet que l'on peut déplier et filtrer.</p>
  *
- * <p>C'est l'unique endroit du frontal qui écrive un journal. Le contexte de trace
- * s'y ajoutera à l'étape B4, sans toucher aux appelants.</p>
+ * <p>C'est l'unique endroit du frontal qui écrive un journal. Il ne lit pas le
+ * contexte de trace : depuis l'étape B4, les identifiants (<code>trace_id</code>,
+ * <code>span_id</code>) lui sont fournis par l'appelant, qui les tient depuis le
+ * début du geste, parce qu'après un <code>await</code> le contexte courant est déjà
+ * perdu.</p>
  */
 import { Injectable } from '@angular/core';
 

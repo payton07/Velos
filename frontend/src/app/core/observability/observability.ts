@@ -14,14 +14,20 @@
  * pour enfants.</p>
  */
 import { Injectable } from '@angular/core';
-import { context, SpanStatusCode, trace } from '@opentelemetry/api';
+import { context, isSpanContextValid, SpanStatusCode, trace } from '@opentelemetry/api';
 
 import { Champs } from './journal';
 
 /** Ce que le travail d'un geste peut faire de son span, sans le connaître. */
 export interface GesteEnCours {
-  /** L'identifiant de la trace du geste, lu pendant que son span est actif. */
-  readonly traceId: string;
+  /**
+   * Les identifiants du span du geste, sous les noms du journal des services
+   * (<code>trace_id</code>, <code>span_id</code>), à recopier dans le journal du
+   * geste (étape B4). Ils sont lus une fois, à l'ouverture du span : après un
+   * <code>await</code>, le contexte courant ne les donne plus. Vide quand aucun
+   * fournisseur n'est installé : on n'écrit pas un identifiant nul.
+   */
+  readonly correlation: Champs;
 
   /**
    * Marque le geste en échec : le span passe en ERROR, avec la catégorie pour
@@ -58,8 +64,9 @@ export class Observability {
   async avecSpan<T>(nom: string, travail: (geste: GesteEnCours) => Promise<T>): Promise<T> {
     const span = this.tracer.startSpan(nom);
     const contexteGeste = trace.setSpan(context.active(), span);
+    const ids = span.spanContext();
     const geste: GesteEnCours = {
-      traceId: span.spanContext().traceId,
+      correlation: isSpanContextValid(ids) ? { trace_id: ids.traceId, span_id: ids.spanId } : {},
       dans: (f) => context.with(contexteGeste, f),
       echouer: (categorie, champs) => {
         span.setAttributes(champs);

@@ -369,4 +369,59 @@ describe('ParcStore, requêtes enfants du geste', () => {
       expect(s.parentSpanContext?.spanId).toBe(geste.spanContext().spanId);
     }
   });
+
+  /** Le magasin, avec un journal qui retient chaque événement (étape B4). */
+  function configurerAvecJournal(api: Partial<ParcApi>) {
+    const evenements: { nom: string; champs: Champs }[] = [];
+    const journal: Journal = {
+      info: (nom: string, champs: Champs = {}) => evenements.push({ nom, champs }),
+      warn: (nom: string, champs: Champs = {}) => evenements.push({ nom, champs }),
+    };
+    TestBed.configureTestingModule({
+      providers: [
+        { provide: ParcApi, useValue: api },
+        { provide: Journal, useValue: journal },
+      ],
+    });
+    return { store: TestBed.inject(ParcStore), evenements };
+  }
+
+  it('geste.termine de louer porte le trace_id et le span_id de geste.louer', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      ouvrir: () => requete('POST /locations', EN_COURS),
+      stations: () => requete('GET /stations', STATIONS),
+      locations: () => requete('GET /locations', [EN_COURS]),
+    });
+
+    await store.louer('ST-COMEDIE');
+
+    const geste = exportateur.getFinishedSpans().find((s) => s.name === 'geste.louer')!;
+    expect(evenements).toHaveLength(1);
+    expect(evenements[0].nom).toBe('geste.termine');
+    expect(evenements[0].champs['trace_id']).toBe(geste.spanContext().traceId);
+    expect(evenements[0].champs['span_id']).toBe(geste.spanContext().spanId);
+  });
+
+  it('geste.echec porte aussi les identifiants, que le span ne reçoit pas en attributs', async () => {
+    const { store, evenements } = configurerAvecJournal({
+      ouvrir: () => throwError(() => new HttpErrorResponse({ status: 409 })),
+    });
+
+    await store.louer('ST-GARE');
+
+    const [geste] = exportateur.getFinishedSpans();
+    expect(evenements).toEqual([
+      {
+        nom: 'geste.echec',
+        champs: {
+          'geste.nom': 'louer',
+          'echec.categorie': 'refus-du-service',
+          'echec.statut': 409,
+          trace_id: geste.spanContext().traceId,
+          span_id: geste.spanContext().spanId,
+        },
+      },
+    ]);
+    expect(geste.attributes).toEqual({ 'echec.categorie': 'refus-du-service', 'echec.statut': 409 });
+  });
 });
