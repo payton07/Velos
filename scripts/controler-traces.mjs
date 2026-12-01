@@ -284,13 +284,16 @@ const TRACER_JDBC = 'io.opentelemetry.jdbc';
 
 /**
  * La trace de bout en bout la plus récente : celle d'un geste « louer » ou
- * « rendre » du navigateur, racine de sa trace, qui traverse les trois services.
+ * « rendre » du navigateur, réussi, racine de sa trace, qui traverse les trois
+ * services. On écarte les gestes en ERROR : un « louer » refusé par le parc
+ * traverse bien les trois services, mais s'arrête avant de recharger la page.
  *
  * @return { geste, spans } (spans : toute la trace), ou null s'il n'y en a pas
  */
 export function traceDeBoutEnBout(spans) {
   const gestes = spans
     .filter((s) => s.service === SERVICE_FRONTAL && GESTES_B3.includes(s.nom) && !s.parentSpanId)
+    .filter((s) => s.statut !== 'ERROR')
     .sort((a, b) => b.debut - a.debut);
   for (const geste of gestes) {
     const lot = spans.filter((s) => s.traceId === geste.traceId);

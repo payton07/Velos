@@ -176,7 +176,7 @@ node scripts/demarrer.mjs parc -Dparc.consolidation-ms=1200
 
 Sous macOS, Linux et Git Bash, `sh scripts/demarrer.sh parc` fait la même chose.
 
-### Avec la chaîne d'observabilité (étapes B1 à B3)
+### Avec la chaîne d'observabilité (étapes B1 à B4)
 
 Le Collector et Jaeger tournent dans Docker ; l'agent OpenTelemetry s'attache aux deux JVM avec `--agent`, et le navigateur exporte ses propres traces.
 L'ordre reste le même : la chaîne, puis le parc, puis les locations, puis l'interface web.
@@ -184,6 +184,7 @@ L'ordre reste le même : la chaîne, puis le parc, puis les locations, puis l'in
 ```
 docker compose -f observabilite/docker-compose.yml up -d
 node resources/telecharger-agent.mjs          (une seule fois)
+rm -rf journaux                               (vider les journaux d'une exécution précédente)
 node scripts/demarrer.mjs parc --agent        (terminal 1)
 node scripts/demarrer.mjs locations --agent   (terminal 2)
 node resources/scenarios.mjs
@@ -194,6 +195,7 @@ Puis, dans **http://localhost:4200**, cliquer « Louer » sur une station, puis 
 
 ```
 node scripts/controler-traces.mjs
+node scripts/controler-correlation.mjs
 ```
 
 Le Collector écoute sur **4317** (OTLP/gRPC, les deux JVM) et sur **4318** (OTLP/HTTP, le navigateur, avec un CORS limité à `http://localhost:4200`).
@@ -201,6 +203,22 @@ Les traces sont visibles sur **http://localhost:16686**, sous trois services : `
 Un clic sur « Louer » ou « Rendre » donne une seule trace, du geste du navigateur jusqu'aux requêtes SQL du parc.
 Les contrôles du point B3 exigent un geste fait dans le navigateur : avec les seuls scénarios, `controler-traces.mjs` échoue et dit quoi faire.
 Pour arrêter : `Ctrl-C` dans les trois terminaux, puis `docker compose -f observabilite/docker-compose.yml down`.
+
+#### Corréler un journal et une trace (étape B4)
+
+Avec `--agent`, chaque ligne du journal du métier porte le `trace_id` et le `span_id` du span dans lequel elle est écrite, dans le fichier `journaux/<service>.log` (champs JSON) comme dans la console (`trace_id=... span_id=...` en fin de ligne).
+Sans agent, ces champs sont absents : aucune valeur n'est inventée.
+À partir du seul TraceId d'une trace vue dans Jaeger, on retrouve ses lignes :
+
+```
+node examples/relier-journal-trace.mjs --journal journaux/locations.log --trace <trace_id>
+```
+
+`controler-correlation.mjs` demande à Jaeger la trace de chaque ligne et vérifie que le span de même TraceId et de même SpanId existe, que c'est celui de l'opération (`location.ouverture`, `location.restitution`, ou le span de la requête du parc pour `parc.mouvement_refuse`) et qu'il porte les mêmes valeurs.
+Il imprime une ligne `location.cloturee` à côté de son span, la commande ci-dessus pour cette ligne, et le TraceId du dernier geste « Rendre » vu dans Jaeger.
+Il faut vider `journaux/` avant de démarrer les services : une ligne d'une exécution sans agent, ou d'une trace effacée par un redémarrage de la chaîne (Jaeger garde les traces en mémoire), fait échouer le contrôle.
+
+Côté navigateur, `geste.termine` et `geste.echec` portent le `trace_id` et le `span_id` du span du geste, visibles dans la console des outils de développement : le `trace_id` est celui de la trace du geste dans Jaeger.
 
 ---
 
@@ -223,10 +241,10 @@ Les valeurs attendues sont dans `resources/ATTENDU.md`.
 ## 8. Tests
 
 ```
-mvn -f parc/pom.xml test               26 tests
-mvn -f locations/pom.xml test          66 tests
-cd frontend && npm test                36 tests
-node --test scripts/test/*.test.mjs    88 tests
+mvn -f parc/pom.xml test               29 tests
+mvn -f locations/pom.xml test          69 tests
+cd frontend && npm test                40 tests
+node --test scripts/test/*.test.mjs    99 tests
 ```
 
 Les tests des services ne demandent ni réseau ni base externe.
@@ -310,6 +328,11 @@ Si la première requête d'un geste est dans la trace mais pas les suivantes, le
 
 ### Le navigateur n'exporte rien
 Le Collector doit tourner et publier le port 4318, et répondre au contrôle préalable de l'origine `http://localhost:4200` (bloc `cors` de `observabilite/otel-collector-config.yaml`).
+
+### `trace_id` absent du journal
+Le service a été lancé sans `--agent` : c'est l'agent qui fournit le `trace_id` et le `span_id` au journal.
+Si une seule ligne n'en porte pas, elle a été écrite hors de la portée d'un span, par exemple dans le `catch` d'un `try` avec ressource, où la portée est déjà fermée.
+Si `controler-correlation.mjs` échoue parce que des lignes plus anciennes n'en portent pas, vider `journaux/` et redémarrer les services.
 
 ---
 

@@ -16,7 +16,12 @@ import java.util.function.Supplier;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import hai913i.tp3.locations.depot.LocationDepot;
 import hai913i.tp3.locations.domaine.EtatLocation;
 import hai913i.tp3.locations.domaine.Location;
@@ -362,6 +367,48 @@ class SpansServiceLocationsTest {
                     .doesNotContain("panne imprévue")
                     .doesNotContain("aucun vélo");
         }
+    }
+
+    /** Un événement du journal et le SpanId du span courant au moment où il est écrit. */
+    private record Ecrit(String evenement, String spanId) {
+    }
+
+    @Test
+    void chaque_evenement_du_journal_est_ecrit_pendant_que_son_span_est_courant() {
+        //  Étape B4 : l'agent recopie dans le MDC le span courant au moment de
+        //  l'écriture. On relève donc ce span-là, dans l'appendeur, et on vérifie
+        //  que c'est le span manuel de l'opération, et non son parent.
+        List<Ecrit> ecrits = new ArrayList<>();
+        Logger journaliseur = (Logger) LoggerFactory.getLogger(ServiceLocations.class);
+        AppenderBase<ILoggingEvent> releve = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent e) {
+                ecrits.add(new Ecrit(e.getMessage(), Span.current().getSpanContext().getSpanId()));
+            }
+        };
+        Level niveauAvant = journaliseur.getLevel();
+        journaliseur.setLevel(Level.INFO);
+        releve.start();
+        journaliseur.addAppender(releve);
+        try {
+            service.ouvrir("ST-COMEDIE", COURRIEL, MOT_DE_PASSE);
+            service.restituer("L-0001", "ST-ARCEAUX");
+            parc.retrait = () -> {
+                throw new MouvementRefuse("aucun vélo disponible à la station ST-GARE");
+            };
+            rattraper(() -> service.ouvrir("ST-GARE", COURRIEL, MOT_DE_PASSE));
+        } finally {
+            journaliseur.detachAppender(releve);
+            journaliseur.setLevel(niveauAvant);
+        }
+
+        List<SpanData> ouvertures = OTEL.getSpans().stream()
+                .filter(s -> s.getName().equals("location.ouverture")).toList();
+        assertThat(ouvertures).hasSize(2);
+        assertThat(ecrits).containsExactly(
+                new Ecrit("location.ouverte", ouvertures.get(0).getSpanId()),
+                new Ecrit("location.cloturee", seulSpan("location.restitution").getSpanId()),
+                new Ecrit("location.echec", ouvertures.get(1).getSpanId()));
     }
 
     /** Lance l'appel et ignore la faute attendue : on ne regarde que les spans. */

@@ -192,13 +192,15 @@ describe('Observability, un span par geste', () => {
     expect(span.ended).toBe(true);
   });
 
-  it('le travail recoit l identifiant de la trace de son span', async () => {
+  it('le travail recoit le trace_id et le span_id de son span', async () => {
     const observability = TestBed.inject(Observability);
 
-    const traceId = await observability.avecSpan('geste.essai', async (geste) => geste.traceId);
+    const correlation = await observability.avecSpan('geste.essai', async (geste) => geste.correlation);
 
-    expect(traceId).toBe(spans()[0].spanContext().traceId);
-    expect(traceId).toMatch(/^[0-9a-f]{32}$/);
+    const ids = spans()[0].spanContext();
+    expect(correlation).toEqual({ trace_id: ids.traceId, span_id: ids.spanId });
+    expect(correlation['trace_id']).toMatch(/^[0-9a-f]{32}$/);
+    expect(correlation['span_id']).toMatch(/^[0-9a-f]{16}$/);
   });
 });
 
@@ -256,5 +258,33 @@ describe('Observability, contexte du geste après un await', () => {
 
     expect(valeur).toBe(exportateur.getFinishedSpans()[0].spanContext().traceId);
     expect(trace.getActiveSpan()).toBeUndefined();
+  });
+
+  it('après un await, le contexte courant est perdu mais la corrélation reste celle du geste', async () => {
+    const observability = TestBed.inject(Observability);
+
+    const { courant, correlation } = await observability.avecSpan('geste.rendre', async (geste) => {
+      await Promise.resolve();
+      return { courant: trace.getActiveSpan(), correlation: geste.correlation };
+    });
+
+    //  C'est pourquoi le journal ne lit pas le contexte : il n'y trouverait rien ici.
+    expect(courant).toBeUndefined();
+    const ids = exportateur.getFinishedSpans()[0].spanContext();
+    expect(correlation).toEqual({ trace_id: ids.traceId, span_id: ids.spanId });
+  });
+});
+
+/**
+ * Sans fournisseur de traces (étape B4) : l'API rend un span non enregistré, dont
+ * les identifiants sont nuls. On n'en recopie aucun dans le journal.
+ */
+describe('Observability, sans fournisseur', () => {
+  it('la corrélation est vide : aucun identifiant nul n est écrit', async () => {
+    const observability = TestBed.inject(Observability);
+
+    const correlation = await observability.avecSpan('geste.louer', async (geste) => geste.correlation);
+
+    expect(correlation).toEqual({});
   });
 });

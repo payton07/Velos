@@ -24,6 +24,11 @@
  * <code>fetch</code> a donc le geste pour parent, et l'en-tête
  * <code>traceparent</code> qu'elle envoie porte la trace du geste jusqu'aux
  * services.</p>
+ *
+ * <p>Corrélation (étape B4) : <code>geste.termine</code> et <code>geste.echec</code>
+ * portent le <code>trace_id</code> et le <code>span_id</code> du span du geste, sous
+ * les mêmes noms que le journal des services. Une recherche sur le TraceId relie la
+ * ligne de la console du navigateur, la trace dans Jaeger et les lignes des services.</p>
  */
 import { computed, inject, Injectable, signal } from '@angular/core';
 import { firstValueFrom, Observable } from 'rxjs';
@@ -128,6 +133,7 @@ export class ParcStore {
         this.journal.info('geste.termine', {
           'geste.nom': nom,
           'geste.duree_ms': Math.round(performance.now() - debut),
+          ...geste.correlation,
         });
       } catch (cause) {
         const echec = echecDepuis(cause);
@@ -139,8 +145,10 @@ export class ParcStore {
           'echec.categorie': echec.categorie,
           ...(echec.statut === undefined ? {} : { 'echec.statut': echec.statut }),
         };
+        //  Les identifiants vont au journal seulement : sur le span, ils
+        //  existent déjà, ce ne sont pas des attributs.
         geste.echouer(echec.categorie, champs);
-        this.journal.warn('geste.echec', { 'geste.nom': nom, ...champs });
+        this.journal.warn('geste.echec', { 'geste.nom': nom, ...champs, ...geste.correlation });
       } finally {
         this._enCours.set(false);
       }
