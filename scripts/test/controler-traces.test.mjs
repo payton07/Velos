@@ -601,6 +601,13 @@ test('gestesCoupes : signale le geste plus récent dont la propagation est cass�
   assert.deepEqual(gestesCoupes(aplatir(lot(fenetreB3())), traceDeBoutEnBout(aplatir(lot(fenetreB3())))), []);
 });
 
+test('traceDeBoutEnBout : un geste refusé plus récent (ERROR) ne remplace pas le dernier geste réussi', () => {
+  const groupes = fenetreB3({ trace: 'refuse', debut: 1000 });
+  groupes[0].spans[0].status = { code: 2, message: 'refus-du-service' };
+  const spans = aplatir([lot(fenetreB3({ trace: 'reussi', debut: 0 })), lot(groupes)]);
+  assert.equal(traceDeBoutEnBout(spans).geste.traceId, 'reussi');
+});
+
 test('traceDeBoutEnBout : seuls louer et rendre comptent, rafraichir et voir_rapport ne vont pas au SQL du parc', () => {
   assert.deepEqual(GESTES_B3, ['geste.louer', 'geste.rendre']);
   assert.equal(traceDeBoutEnBout(aplatir(lot(fenetreB3({ nomGeste: 'geste.rafraichir' })))), null);
