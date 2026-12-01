@@ -3,12 +3,18 @@ package hai913i.tp3.parc.service;
 import static io.opentelemetry.sdk.testing.assertj.OpenTelemetryAssertions.assertThat;
 import static io.opentelemetry.sdk.testing.assertj.OpenTelemetryAssertions.assertThatThrownBy;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.slf4j.LoggerFactory;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import hai913i.tp3.parc.depot.ParcDepot;
 import hai913i.tp3.parc.domaine.EtatVelo;
 import hai913i.tp3.parc.domaine.Station;
@@ -177,6 +183,36 @@ class SpansServiceParcTest {
                 STATION, "ST-GARE",
                 AttributeKey.stringKey("parc.operation"), "retrait",
                 AttributeKey.stringKey("parc.motif"), "aucun_velo"));
+    }
+
+    @Test
+    void la_ligne_parc_mouvement_refuse_est_ecrite_pendant_que_le_span_de_la_requete_est_courant() {
+        //  Étape B4 : l'agent recopie dans le MDC le span courant au moment de
+        //  l'écriture. Le refus n'a pas de span à lui : sa ligne doit donc porter
+        //  le SpanId du SERVER de l'agent, celui qui reçoit aussi l'événement.
+        List<String> ecrits = new ArrayList<>();
+        Logger journaliseur = (Logger) LoggerFactory.getLogger(ServiceParc.class);
+        AppenderBase<ILoggingEvent> releve = new AppenderBase<>() {
+            @Override
+            protected void append(ILoggingEvent e) {
+                ecrits.add(e.getMessage() + " " + Span.current().getSpanContext().getSpanId());
+            }
+        };
+        Level niveauAvant = journaliseur.getLevel();
+        journaliseur.setLevel(Level.INFO);
+        releve.start();
+        journaliseur.addAppender(releve);
+        Span requete = tracer.spanBuilder("POST /stations/{code}/retrait").startSpan();
+        try (Scope portee = requete.makeCurrent()) {
+            assertThatThrownBy(() -> service.retirer("ST-GARE")).isInstanceOf(MouvementImpossible.class);
+        } finally {
+            requete.end();
+            journaliseur.detachAppender(releve);
+            journaliseur.setLevel(niveauAvant);
+        }
+
+        assertThat(ecrits).containsExactly("parc.mouvement_refuse " + requete.getSpanContext().getSpanId());
+        assertThat(seulSpan().getEvents()).extracting(EventData::getName).containsExactly("parc.mouvement_refuse");
     }
 
     @Test
