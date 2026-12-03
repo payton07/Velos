@@ -27,6 +27,25 @@ velos-tp3/
 
 Rien n'est à déplacer ni à renommer ensuite.
 
+### Partir du dépôt Git
+
+Le code de ce rendu est dans un dépôt Git, qui tient le rôle de `starter.zip`.
+`resources.zip` et `examples.zip` restent à télécharger sur Moodle : ce sont les ressources de l'enseignant, et le dépôt ne les contient pas.
+
+```
+git clone https://github.com/payton07/Velos.git velos-tp3
+# les deux archives de Moodle se placent à côté de velos-tp3/, puis on les extrait ici
+unzip resources.zip
+unzip examples.zip
+cd velos-tp3
+```
+
+Comme elles portent la racine `velos-tp3/`, on les extrait dans le dossier qui **contient** `velos-tp3/`, et non dedans : on obtient `velos-tp3/resources/` et `velos-tp3/examples/`.
+Sans `unzip`, l'extracteur du système fait la même chose, à condition de choisir ce même dossier.
+
+Dans les blocs de commandes de ce README, une ligne qui commence par `#` est une indication : elle ne se tape pas, et un shell l'ignore de toute façon.
+Chaque autre ligne se copie telle quelle dans `sh` ou `zsh` ; ce qui est entre `<` et `>` est à remplacer par la valeur indiquée.
+
 **Toutes** les commandes de ce README, du sujet et des deux autres README se lancent depuis la racine `velos-tp3/`, sauf lorsqu'elles disent explicitement de changer de répertoire (`cd frontend`).
 Sous Windows, extrayez dans un dossier court comme `C:\tp3` (voir §10).
 
@@ -88,22 +107,59 @@ parc/*-list, parc-page  l'affichage ; aucun composant n'appelle l'API
 
 ---
 
-## 3. Ce qui manque (volontairement)
+## 3. Ce qu'on a ajouté
 
-L'application **n'émet aucune télémétrie applicative** :
+Le projet de démarrage n'émettait aucune télémétrie : aucune ligne de journal, aucun span, aucune dépendance OpenTelemetry, aucun Collector.
+Voici ce qu'on y a ajouté.
 
-- pas une seule ligne de journalisation, dans aucune des deux applications
-  dorsales ni dans le frontal ;
-- aucun span écrit à la main, aucune annotation d'instrumentation ;
-- aucune dépendance OpenTelemetry dans les `pom.xml` ni dans le
-  `package.json` ;
-- aucun Collector, aucun Jaeger, aucun `docker-compose.yml`.
+- **Des journaux JSON** : les événements du métier (`location.ouverte`, `location.cloturee`, `location.echec`, `parc.mouvement_refuse`) sont écrits par `ServiceLocations` et `ServiceParc`, en JSON dans `journaux/<service>.log` et lisibles dans la console ; le navigateur écrit `geste.termine` et `geste.echec` dans la sienne.
+- **Des spans manuels** là où l'agent ne voit rien : `location.ouverture`, `location.restitution` et `parc.consolidation_indice` (spans explicites), `abonne.verification` (annotation `@WithSpan`) et un span par geste dans le navigateur ; le reste (HTTP, client HTTP, dépôts, ORM, SQL) vient de l'agent Java OpenTelemetry.
+- **Une chaîne Collector et Jaeger** dans `observabilite/` : les deux JVM exportent en OTLP/gRPC (4317), le navigateur en OTLP/HTTP (4318), et le Collector (distribution contrib 0.162.0) est le seul à parler à Jaeger (16686) ; il masque au passage ce qu'aucun service ne doit publier (voir le tableau plus bas).
+- **La propagation et la corrélation** : un geste du navigateur et toutes les requêtes qu'il entraîne forment une seule trace (`traceparent`, autorisé par le CORS des locations), et chaque ligne de journal porte le `trace_id` et le `span_id` de son span.
+- **Des contrôles et des diagnostics rejouables** dans `scripts/` : un contrôle par point de contrôle, trois scénarios ajoutés (8 à 10), et `diagnostiquer.mjs`, qui répond à Q1 et Q2 avec des nombres tirés des traces (§7).
 
-Lancez les services et exercez-les ; vous verrez que la sortie reste vide.
-C'est le point de départ du TP.
+Un changement de comportement est assumé.
+Un code de station **mal formé** (qui ne suit pas `ST-` puis 2 à 20 majuscules) est refusé en **400** par le service des locations, avant d'atteindre le métier, au lieu du 404 que renvoyait le parc : un texte quelconque tapé à cet endroit (un mot de passe, une adresse) ne part ainsi jamais au parc et ne peut finir dans aucun journal.
+Un code bien formé mais inconnu (`ST-AILLEURS`) donne toujours 404, et les 21 contrôles de `verifier-fonctionnel.mjs` passent.
 
-**Décider où observer, quoi émettre et comment, c'est le travail demandé.**
-Le sujet dit ce qui est attendu.
+Une limite est observée sans être corrigée : une ouverture **valide** envoyée avec un en-tête `Accept` que le service ne sait pas produire (`text/plain`) crée la location, **puis** reçoit un 406.
+Spring choisit le format de la réponse après l'exécution du contrôleur ; on l'a constaté en rejouant la requête (406, et la location suivante apparaît dans `GET /locations`).
+C'est pour cela que `requetes-hostiles.mjs` envoie son `Accept` piégé sur une lecture.
+
+### Ce qu'on a choisi de ne pas collecter, et pourquoi
+
+| Donnée | Ce qu'on fait | Pourquoi | Ce qui le vérifie |
+| ------ | ------------- | -------- | ----------------- |
+| mot de passe et adresse complète | `Abonnes.verifier` est le seul à les lire ; son span `abonne.verification` n'a aucun `@SpanAttribute`, `DemandeLocation.toString()` ne montre aucune valeur, et ni le journal ni nos spans ne les reçoivent | c'est exactement ce qu'un incident de confidentialité ferait sortir, et aucune question ne les demande | `verifier-confidentialite.mjs` (secret, fragment, nom de champ, adresse), `requetes-hostiles.mjs` |
+| domaine de l'adresse | on le garde dans le registre des locations, sans l'écrire ni dans un journal ni sur un span | la sentinelle l'autorise, mais aucune de nos questions n'en a besoin | la sentinelle compte `domaine_seul` : 0 sur les journaux et les preuves |
+| identifiant du vélo | il part au parc dans le corps du dépôt, jamais dans le chemin ; le parc n'écrit que des codes dans `parc.mouvement_refuse`, et pas le message de la faute, qui le contient | aucune question ne porte sur un vélo précis | aucune occurrence de `V-0` dans les journaux ni dans Jaeger |
+| corps des requêtes et des réponses | Spring Web reste en ERROR, les 400 répondent avec les seuls noms des champs, et l'agent ne lit pas les corps | un corps contient le mot de passe ; en DEBUG, Spring l'imprimerait | `requetes-hostiles.mjs` : aucune réponse ni ligne ne recopie la saisie |
+| en-têtes HTTP | on ne configure aucune capture d'en-tête dans l'agent ; mais l'agent tire quand même trois en-têtes en attributs du span SERVER : `User-Agent` dans `user_agent.original`, `Host` dans `server.address`, `X-Forwarded-For` et `Forwarded` dans `client.address`. Le Collector retire `user_agent.original`, ne garde `server.address` que s'il vaut `localhost`, `127.0.0.1` ou `::1`, et ne garde `client.address` et `network.peer.address` que s'ils ont la forme d'une adresse IPv4 ou IPv6 ; sinon, il les remplace par `REDACTED` | `Authorization` ou un en-tête piégé recopierait un secret ; l'appelant écrit ces trois en-têtes comme il veut, et Tomcat refuse un `Host` mal formé (400) après l'ouverture du span | aucun attribut `http.request.header.*` ni `user_agent.original` dans Jaeger ; `requetes-hostiles.mjs` (en-têtes piégés) puis la sentinelle ; `observabilite.test.mjs` |
+| message et pile d'exception sur nos spans explicites | le statut ERROR porte le motif (`station_inconnue`, `inattendu`…), jamais le message, et on n'appelle jamais `recordException` ; le navigateur fait de même | le message d'une faute recopie souvent une saisie (un code, une référence) | `controler-traces.mjs`, la sentinelle |
+| exception sur `abonne.verification` | c'est l'agent qui l'enregistre, parce que le span vient de `@WithSpan` : il garde `AbonneRefuse` et son message, qui est fixe (« abonné ou mot de passe incorrect ») et ne contient ni l'adresse ni le mot de passe | c'est la seule exception que l'agent voit passer sur nos spans, et on a choisi un message qui ne dit rien de la saisie | dans Jaeger, les événements `exception` de ce span n'ont que ce message, et aucun autre span n'en porte |
+| code de station non reconnu | on écrit « inconnue » à la place, dans le journal comme sur le span, des deux côtés | le code vient de l'utilisateur : on n'écrit que les six codes lus en base | `requetes-hostiles.mjs` : `parc.station=inconnue` |
+| `motDePasse` ou `courriel` en paramètre d'URL | l'agent remplace leur valeur par `REDACTED` ; comme il en garde le nom, notre filtre `FiltreUrlTelemetrie` remplace en plus toute `url.query` présente par `REDACTED`, puisque aucune route n'a de paramètre | un client maladroit peut les mettre dans l'URL, et le nom `motDePasse` est lui-même compté par la sentinelle | dans Jaeger, `url.query` vaut `REDACTED` ; `FiltreUrlTelemetrieTest` dans chaque service |
+| chemin non conforme (`url.path`) | deux défenses, avec les mêmes routes : `FiltreUrlTelemetrie`, dans chaque service, remplace `url.path` par `REDACTED` sur le span SERVER de l'agent quand le chemin n'a pas la forme d'une route du service (`/stations/ST-…` pour le parc, `/locations/L-nnnn…` pour les locations), sans changer ni la requête ni la réponse ; puis le processeur `transform/confidentialite` du Collector applique la même règle à tous les spans | l'agent recopie le chemin reçu tel quel, et `encodeURIComponent` ne code ni `!` ni `-` : un mot de passe mis dans le chemin ressortait en clair dans Jaeger. Tomcat rejette en 400 certaines URL (`%2F`, `%5C`, `%00`, `%` seul) avant tout filtre, alors que l'agent a déjà ouvert le span : seul le Collector les voit | `requetes-hostiles.mjs` (dont deux requêtes rejetées par Tomcat) puis la sentinelle : 0 sur Jaeger ; `FiltreUrlTelemetrieTest` ; `observabilite.test.mjs` |
+| méthode HTTP inventée (`http.request.method_original`) | le Collector la remplace par `REDACTED` dès qu'elle existe | l'agent ne pose cet attribut que pour une méthode qu'il ne connaît pas (`http.request.method` vaut alors `_OTHER`), et il recopie ce que l'appelant a envoyé, par exemple les lettres du mot de passe | dans Jaeger, la méthode inventée donne un span `HTTP /error` en 405, avec `http.request.method` = `_OTHER` et `http.request.method_original` = `REDACTED` |
+| ligne de commande de la JVM, chemin de `java`, nom de la machine | retirés de la ressource par `otel.resource.disabled.keys` | ils contiennent le dossier du compte et le nom du poste, et ne servent à aucune question | aucun `process.command_line`, `process.executable.path` ni `host.name` dans Jaeger |
+| métriques et journaux par OTLP | `otel.metrics.exporter=none` et `otel.logs.exporter=none` ; le navigateur n'exporte que des traces | les journaux sont déjà dans des fichiers, et les métriques viennent à la partie D | le Collector n'a qu'un pipeline `traces` |
+| bruit | aucune ligne pour un 400, 405, 406 ou 415, et aucun span manuel sur les contrôleurs, les dépôts ni le rapport | le span SERVER de l'agent porte déjà ces statuts, et le rapport est déjà découpé par l'agent autour de `parc.consolidation_indice` | `requetes-hostiles.mjs` : 22 requêtes, une seule ligne ajoutée à chaque journal |
+
+### Ce qui reste collecté
+
+Ce qui suit a été constaté dans Jaeger après `verifier-fonctionnel.mjs`, `requetes-hostiles.mjs`, les sept scénarios et des requêtes faites à la main (`POST /stations/<mot de passe>%2F/retrait` au parc, `GET /locations/<mot de passe>%5C` et une méthode inventée aux locations, des en-têtes `User-Agent`, `Host`, `X-Forwarded-For` et `Forwarded` piégés avec le mot de passe et l'adresse), en lisant tous les attributs des spans et de leur ressource.
+On le garde pour l'instant, et on y reviendra à l'étape D2.
+
+- `client.address` et `network.peer.address`, seulement quand ils ont la forme d'une adresse IP (`127.0.0.1` ; `0:0:0:0:0:0:0:1`, c'est-à-dire `::1`, n'apparaît qu'avec `curl`, qui passe par IPv6), avec le port de l'appelant ; `server.address` seulement quand il vaut `localhost` ou `127.0.0.1`. Ce que les en-têtes piégés y mettaient vaut `REDACTED`, et `user_agent.original` n'existe plus dans Jaeger.
+- sur les spans CLIENT des locations vers le parc : `url.full` (`http://localhost:8081/stations/ST-COMEDIE/retrait`), avec `server.address` et `server.port`. Le chemin y contient un code de station déjà validé par les locations ; le Collector ne touche pas `url.full`, ni côté JVM ni côté navigateur.
+- `url.path` quand il est conforme, donc la référence d'une location (`/locations/L-0001/restitution`) et le code d'une station (`/stations/ST-COMEDIE/retrait`, y compris un code bien formé mais inconnu comme `ST-AILLEURS`), que l'on assume parce qu'ils sont aussi sur nos spans.
+  Chaque requête hostile a son span SERVER, avec son statut (200, 400, 401, 404, 405, 406, 415). Celles que Tomcat rejette (`%2F`, `%5C`, `Host` mal formé) n'ont pas de route et ne passent pas par le filtre : ce qu'elles portent vaut `REDACTED` grâce au Collector, comme les chemins hostiles qui atteignent le filtre.
+  On a compté dans la réponse brute de Jaeger, pour chacun des deux services : le mot de passe 0 fois, `Zx9` 0 fois, `ZX9VOLETANDEM` 0 fois, l'adresse 0 fois, `umontpellier` 0 fois, `%21` 0 fois, `%40` 0 fois, `motDePasse` 0 fois, `user_agent.original` 0 fois ; `REDACTED` 5 fois côté parc et 17 fois côté locations (chemins, `url.query`, méthode inventée, `server.address`, `client.address`).
+- dans la ressource : `process.pid`, `os.type`, `os.description` et `os.version`, `host.arch`, `process.runtime.*` (version exacte du JDK), `service.instance.id`.
+- sur les spans de la base : `db.user` (`sa`), `db.connection_string` (`h2:mem:`), et les requêtes SQL, paramétrées (`?`).
+- dans le journal, quand le parc est injoignable : la ligne ERROR `location.echec` garde la pile, qui donne l'adresse du parc (`http://localhost:8081`).
+
+Après `requetes-hostiles.mjs`, la sentinelle passe sur les journaux comme sur Jaeger (§8).
 
 ---
 
@@ -119,7 +175,7 @@ Le sujet dit ce qui est attendu.
 | Angular     | **21.2** · TypeScript **5.9**            |
 | Vitest      | **4.1.11** · jsdom **29.1.1**            |
 | Agent Java OpenTelemetry | **2.32.0** (`node resources/telecharger-agent.mjs`) |
-| OpenTelemetry Collector  | **0.162.0** (image Docker épinglée)         |
+| OpenTelemetry Collector  | **0.162.0**, distribution contrib (image Docker `otel/opentelemetry-collector-contrib` épinglée, pour le processeur `transform`) |
 | Jaeger                   | **2.22.0** (image Docker épinglée)          |
 | API OpenTelemetry Java   | **1.66.0** (BOM importé, aligné sur l'agent) · annotations **2.32.0** |
 | `@opentelemetry/api`     | **1.9.1** (version exacte, la 1.10.0 bloquerait le SDK du navigateur) |
@@ -133,6 +189,29 @@ Leur configuration tient dans un seul fichier, `frontend/src/app/core/observabil
 
 Java 17 est le minimum.
 Node doit satisfaire `^20.19.0 || ^22.12.0 || ^24.0.0` (exigence d'Angular 21).
+
+### Versions utilisées pour ce rendu
+
+C'est sur cette machine que toute la validation du §8 a été jouée.
+
+| Outil | Version |
+| ----- | ------- |
+| JDK | OpenJDK **21.0.5** (Eclipse Temurin, build 21.0.5+11-LTS) |
+| Maven | **3.9.9** |
+| Node · npm | **22.18.0** · **10.9.3** |
+| Docker | **29.8.1** |
+| Docker Compose | **v5.5.1** |
+| Système | macOS **27.2** (build 26B123), processeur ARM |
+| IDE | IntelliJ IDEA **2025.3.2** |
+
+Avant de construire, on vérifie que sa propre machine convient :
+
+```
+node scripts/verifier-environnement.mjs
+```
+
+Le script lit la version de Java (17 ou plus), de Maven (3.9 ou plus), de Node (`^20.19 || ^22.12 || ^24`) et de npm (10 ou plus), vérifie que le démon Docker répond et que `docker compose` est en v2 ou plus, puis imprime une ligne `OK` ou `ECHEC` par outil.
+Il rend 0 si tout est conforme, 1 sinon : si la suite échoue, on sait tout de suite si cela vient de la machine.
 
 ---
 
@@ -148,6 +227,15 @@ cd frontend && npm ci && cd ..
 
 `npm ci` **et non** `npm install`.
 `npm ci` reconstruit exactement l'arbre décrit par `package-lock.json`.
+
+`mvn clean package` lance aussi les tests de chaque service (35 pour le parc, 76 pour les locations) : la construction échoue si l'un d'eux échoue.
+
+Pour la chaîne d'observabilité, deux commandes de plus, une seule fois : la première télécharge l'agent Java OpenTelemetry à la racine (`opentelemetry-javaagent.jar`, non versionné), la seconde tire les images épinglées du Collector et de Jaeger, puis les démarre.
+
+```
+node resources/telecharger-agent.mjs
+docker compose -f observabilite/docker-compose.yml up -d
+```
 
 ---
 
@@ -183,12 +271,17 @@ L'ordre reste le même : la chaîne, puis le parc, puis les locations, puis l'in
 
 ```
 docker compose -f observabilite/docker-compose.yml up -d
-node resources/telecharger-agent.mjs          (une seule fois)
-rm -rf journaux                               (vider les journaux d'une exécution précédente)
-node scripts/demarrer.mjs parc --agent        (terminal 1)
-node scripts/demarrer.mjs locations --agent   (terminal 2)
+# une seule fois
+node resources/telecharger-agent.mjs
+# vider les journaux d'une exécution précédente
+rm -rf journaux
+# terminal 1
+node scripts/demarrer.mjs parc --agent
+# terminal 2
+node scripts/demarrer.mjs locations --agent
 node resources/scenarios.mjs
-cd frontend && npm start                      (terminal 3)
+# terminal 3
+cd frontend && npm start
 ```
 
 Puis, dans **http://localhost:4200**, cliquer « Louer » sur une station, puis « Rendre » sur la location ouverte, et enfin :
@@ -227,9 +320,12 @@ Côté navigateur, `geste.termine` et `geste.echec` portent le `trace_id` et le 
 Les scénarios et les contrôles viennent de la ressource **« TP3 — Scénarios et données de validation »** ; une fois `resources.zip` extraite (voir §0), ils sont dans `resources/`, et tout se lance depuis la racine :
 
 ```
-node resources/scenarios.mjs              les sept scenarios, et leurs durées
-node resources/verifier-fonctionnel.mjs   21 contrôles du socle fonctionnel
-node resources/verifier-confidentialite.mjs   la sentinelle
+# les sept scenarios, et leurs durées
+node resources/scenarios.mjs
+# 21 contrôles du socle fonctionnel
+node resources/verifier-fonctionnel.mjs
+# la sentinelle
+node resources/verifier-confidentialite.mjs
 ```
 
 `verifier-fonctionnel.mjs` s'appuie sur l'état **initial** du parc, donc lancez-le sur deux services fraîchement démarrés.
@@ -242,8 +338,10 @@ On commence par les 21 contrôles, instrumentation comprise, sur deux services f
 
 ```
 docker compose -f observabilite/docker-compose.yml up -d
-node scripts/demarrer.mjs parc --agent          (terminal 1)
-node scripts/demarrer.mjs locations --agent     (terminal 2)
+# terminal 1
+node scripts/demarrer.mjs parc --agent
+# terminal 2
+node scripts/demarrer.mjs locations --agent
 node resources/verifier-fonctionnel.mjs
 ```
 
@@ -253,18 +351,26 @@ On redémarre la chaîne : Jaeger garde les traces en mémoire, et sans cela la 
 ```
 docker compose -f observabilite/docker-compose.yml down
 docker compose -f observabilite/docker-compose.yml up -d
-rm -rf journaux                                 (sous cmd : rmdir /s /q journaux)
-node scripts/demarrer.mjs parc --agent          (terminal 1)
-node scripts/demarrer.mjs locations --agent     (terminal 2)
+# sous cmd : rmdir /s /q journaux
+rm -rf journaux
+# terminal 1
+node scripts/demarrer.mjs parc --agent
+# terminal 2
+node scripts/demarrer.mjs locations --agent
 mkdir -p preuves/scenarios preuves/traces preuves/journaux
 node resources/scenarios.mjs > preuves/scenarios/scenarios-fournis.txt
-node scripts/controler-journaux.mjs             (avant les scénarios ajoutés : il compte les sept)
-node scripts/controler-traces.mjs > preuves/traces/controle-traces.txt   (avant aussi, voir plus bas)
-node scripts/scenarios-ajoutes.mjs              (scénarios 8 et 9)
-node scripts/diagnostiquer.mjs                  (étape C2, voir plus bas)
-Ctrl-C dans le terminal 1 (le parc), puis :
-node scripts/scenarios-ajoutes.mjs --parc-arrete   (scénario 10)
-node scripts/demarrer.mjs parc --agent          (terminal 1, relancé)
+# avant les scénarios ajoutés : il compte les sept
+node scripts/controler-journaux.mjs
+# avant aussi, voir plus bas
+node scripts/controler-traces.mjs > preuves/traces/controle-traces.txt
+# scénarios 8 et 9
+node scripts/scenarios-ajoutes.mjs
+# étape C2, voir plus bas
+node scripts/diagnostiquer.mjs
+# Ctrl-C dans le terminal 1 (le parc), puis le scénario 10
+node scripts/scenarios-ajoutes.mjs --parc-arrete
+# terminal 1, le parc relancé
+node scripts/demarrer.mjs parc --agent
 node scripts/controler-correlation.mjs
 node resources/verifier-confidentialite.mjs
 cp journaux/*.log preuves/journaux/
@@ -320,13 +426,19 @@ Depuis une chaîne fraîche :
 
 ```
 docker compose -f observabilite/docker-compose.yml up -d
-rm -rf journaux                                 (sous cmd : rmdir /s /q journaux)
-node scripts/demarrer.mjs parc --agent          (terminal 1)
-node scripts/demarrer.mjs locations --agent     (terminal 2)
-node resources/scenarios.mjs                    (d'abord, voir plus bas)
+# sous cmd : rmdir /s /q journaux
+rm -rf journaux
+# terminal 1
+node scripts/demarrer.mjs parc --agent
+# terminal 2
+node scripts/demarrer.mjs locations --agent
+# d'abord, voir plus bas
+node resources/scenarios.mjs
 node scripts/diagnostiquer.mjs
-node scripts/diagnostiquer.mjs --avec-409       (ajoute un refus 409 du parc)
-node examples/lire-trace.mjs --trace <TraceId d'un rapport, lu dans la sortie>
+# ajoute un refus 409 du parc
+node scripts/diagnostiquer.mjs --avec-409
+# <TraceId> : celui d'un rapport, lu dans la sortie
+node examples/lire-trace.mjs --trace <TraceId>
 node resources/verifier-confidentialite.mjs --journaux preuves/diagnostics
 ```
 
@@ -381,17 +493,93 @@ Ce qu'elle ne permet pas de dire : un total sûr dans la durée. Les journaux ne
 
 ---
 
-## 8. Tests
+## 8. Tests et validation
 
-```
-mvn -f parc/pom.xml test               29 tests
-mvn -f locations/pom.xml test          69 tests
-cd frontend && npm test                40 tests
-node --test scripts/test/*.test.mjs    132 tests
-```
+| Composant | Commande | Tests |
+| --------- | -------- | ----- |
+| parc | `mvn -f parc/pom.xml test` | 35 |
+| locations | `mvn -f locations/pom.xml test` | 76 |
+| frontal | `cd frontend && npm test -- --watch=false && cd ..` | 40, en 5 fichiers |
+| scripts | `node --test scripts/test/*.test.mjs` | 139 |
 
 Les tests des services ne demandent ni réseau ni base externe.
 `ServiceLocationsTest` n'utilise même pas Spring : le parc y est remplacé par un double de quelques lignes, et l'horloge par une horloge à pas fixe.
+Dans un terminal, `npm test` seul reste en mode surveillance après le premier passage ; `--watch=false` le fait s'arrêter, avec un code de sortie qui dit si les tests passent.
+
+### Valider l'ensemble (étape C3)
+
+On rejoue tout, dans cet ordre, depuis la racine, après la construction du §5.
+Chaque commande est suivie du résultat qu'elle doit donner.
+
+```
+mvn -f parc/pom.xml test
+mvn -f locations/pom.xml test
+cd frontend && npm test -- --watch=false && cd ..
+node --test scripts/test/*.test.mjs
+docker compose -f observabilite/docker-compose.yml down
+docker compose -f observabilite/docker-compose.yml up -d
+# sous cmd : rmdir /s /q journaux
+rm -rf journaux
+# terminal 1
+node scripts/demarrer.mjs parc --agent
+# terminal 2
+node scripts/demarrer.mjs locations --agent
+# terminal 3, à la racine
+node resources/verifier-fonctionnel.mjs
+# toujours dans le terminal 3, puis « Louer » et « Rendre » dans http://localhost:4200
+cd frontend && npm start
+# terminal 4, à la racine
+node scripts/requetes-hostiles.mjs
+node resources/verifier-confidentialite.mjs
+node resources/verifier-confidentialite.mjs --journaux preuves
+```
+
+| Commande | Résultat attendu |
+| -------- | ---------------- |
+| `mvn -f parc/pom.xml test` | `Tests run: 35, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
+| `mvn -f locations/pom.xml test` | `Tests run: 76, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
+| `npm test -- --watch=false` | `Test Files 5 passed (5)`, `Tests 40 passed (40)` |
+| `node --test scripts/test/*.test.mjs` | `# pass 139`, `# fail 0` |
+| `docker compose ... down`, puis `up -d` | `velos-jaeger` et `velos-collector` démarrés, Jaeger vide |
+| `demarrer.mjs parc --agent`, `locations --agent` | une ligne `demarrage du service ... avec l'agent OpenTelemetry`, puis le service écoute sur 8081 et 8080 |
+| `verifier-fonctionnel.mjs` | `OK : le socle fonctionnel est conforme (21 contrôles).` |
+| `npm start`, puis un geste | la page sur http://localhost:4200 ; « Louer » ouvre une location, « Rendre » la clôt, chacun en une trace sous `velos-frontend` |
+| `requetes-hostiles.mjs` | 22 lignes `OK`, une par requête (dont quatre rejetées par Tomcat en 400 : `%2F`, `%5C` et deux `Host` piégés), puis 2 lignes `OK` pour les journaux, chacun avec une seule ligne ajoutée (`location.echec` motif `abonne_refuse`, `parc.mouvement_refuse` station `inconnue`), et enfin `OK : 22 requêtes hostiles, rien de saisi n'est ressorti.` |
+| `verifier-confidentialite.mjs` | `journaux/locations.log`, `journaux/parc.log`, puis les services `parc` et `locations` de Jaeger, à 0 partout, et `OK : 4 source(s) inspectée(s).` ; après le geste du navigateur, le service `velos-frontend` s'y ajoute (5 sources) |
+| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) |
+
+Le point de contrôle de chaque étape se rejoue avec sa commande :
+
+| Point de contrôle | Commande | Résultat attendu |
+| ----------------- | -------- | ---------------- |
+| A0, C3.1 | `node resources/verifier-fonctionnel.mjs` | 21 contrôles OK, sur deux services frais |
+| A2 | `node scripts/controler-journaux.mjs` | OK, juste après les sept scénarios, sur des journaux vidés (§7) |
+| A3, C3.3 | `node scripts/requetes-hostiles.mjs`, puis la sentinelle sur `journaux` et sur `preuves` | aucune saisie dans une réponse ni dans un journal ; la sentinelle ne trouve ni mot de passe, ni fragment, ni nom de champ, ni adresse |
+| B1 à B3 | `node scripts/controler-traces.mjs` | OK après les sept scénarios et un geste « Louer » puis « Rendre » dans le navigateur (§6) |
+| B4 | `node scripts/controler-correlation.mjs` | chaque ligne retrouve son span de même TraceId et de même SpanId (§6) |
+| C1 | `node scripts/scenarios-ajoutes.mjs`, puis `--parc-arrete` | code 0 : statuts conformes et but d'observation visible pour 8, 9 et 10 (§7) |
+| C2 | `node scripts/diagnostiquer.mjs` | code 0 : Q1 et Q2 établies, preuves dans `preuves/diagnostics/` (§7) |
+| C3.2 | les quatre commandes de test ci-dessus | 35, 76, 40 et 139 tests, aucun échec |
+
+Pour finir : `Ctrl-C` dans les terminaux 1, 2 et 3 (le terminal 4 n'a rien qui tourne), puis `docker compose -f observabilite/docker-compose.yml down`.
+
+### Essayer une copie fraîche
+
+Pour vérifier qu'un tiers reconstruit le projet avec ce seul README, on repart de zéro dans un autre dossier :
+
+```
+git clone https://github.com/payton07/Velos.git velos-tp3
+# extraire resources.zip et examples.zip à côté de velos-tp3/ (§0)
+cd velos-tp3
+node scripts/verifier-environnement.mjs
+mvn -f parc/pom.xml clean package
+mvn -f locations/pom.xml clean package
+cd frontend && npm ci && cd ..
+node resources/telecharger-agent.mjs
+```
+
+Puis la séquence « Valider l'ensemble » ci-dessus, à partir de `docker compose ... down`.
+Les ports 8080, 8081, 4200, 4317, 4318 et 16686 doivent être libres : arrêter d'abord une autre copie du projet.
 
 ---
 
@@ -499,15 +687,29 @@ velos-tp3/
 |   `-- src/main/java/hai913i/tp3/locations/
 |-- frontend/             interface web Angular (port 4200)
 |   `-- src/app/
+|-- observabilite/
+|   |-- docker-compose.yml          le Collector et Jaeger, images épinglées
+|   `-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger
 |-- scripts/
-|   |-- demarrer.mjs           demarre un service, au premier plan
+|   |-- demarrer.mjs           demarre un service, au premier plan (--agent : avec l'agent)
+|   |-- demarrer.sh            la même chose, pour sh
+|   |-- verifier-environnement.mjs  versions de Java, Maven, Node, npm, Docker
+|   |-- controler-journaux.mjs      point de contrôle A2
+|   |-- requetes-hostiles.mjs       point de contrôle A3 : requêtes piégées
+|   |-- controler-traces.mjs        points de contrôle B1 à B3
+|   |-- controler-correlation.mjs   point de contrôle B4
 |   |-- scenarios-ajoutes.mjs  les scénarios 8 à 10, leurs traces et leurs lignes de journal
 |   |-- diagnostiquer.mjs      le diagnostic de la lenteur et de l'échec (étape C2)
-|   `-- lib.mjs                fonctions communes
+|   |-- lib.mjs                fonctions communes, dont les options de l'agent
+|   `-- test/                  les tests des scripts (node --test)
+|-- journaux/             (produit, non versionné) parc.log et locations.log, en JSON
 |-- preuves/              (produit, non versionné) sorties des scénarios, des contrôles et des diagnostics
+|   |-- scenarios/  traces/  journaux/
+|   `-- diagnostics/      lenteur.txt, echec.txt, traces/<traceId>.json
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
-|-- package.json          trois raccourcis : npm run parc, npm run locations, npm run frontend
+|-- package.json          raccourcis : npm run parc, locations, frontend, environnement, test:scripts
+|-- opentelemetry-javaagent.jar  (téléchargé, non versionné) l'agent Java OpenTelemetry
 `-- .gitignore
 ```
 

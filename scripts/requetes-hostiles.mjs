@@ -61,6 +61,20 @@ export const REQUETES = [
   //  parc.mouvement_refuse avec parc.station = « inconnue ».
   { cas: 'parc : retrait à une station-secret', service: 'parc', chemin: `/stations/${encodeURIComponent(SECRET)}/retrait`, corps: '', attendu: 404, echo: true },
   { cas: 'parc : lecture d\'une station-adresse', service: 'parc', methode: 'GET', chemin: `/stations/${encodeURIComponent(ADRESSE)}`, attendu: 404, echo: true },
+  //  Étape C3 : Tomcat rejette en 400 une barre oblique (%2F) ou une barre inverse (%5C)
+  //  codées, AVANT tout filtre de Spring. L'agent a déjà ouvert le span SERVER avec le
+  //  chemin brut : seul le Collector peut encore le masquer.
+  { cas: 'parc : chemin rejeté par Tomcat (%2F)', service: 'parc', chemin: `/stations/${SECRET}%2F/retrait`, corps: '', attendu: 400 },
+  { cas: 'chemin rejeté par Tomcat (%5C)', methode: 'GET', chemin: `/locations/${SECRET}%5C`, attendu: 400 },
+  //  Étape C3 : trois en-têtes que l'agent recopie en attributs du span SERVER.
+  //  User-Agent devient user_agent.original, Host server.address, X-Forwarded-For et
+  //  Forwarded client.address. Tomcat refuse un Host mal formé (400), mais l'agent a
+  //  déjà ouvert le span. C'est le Collector qui les retire ou les masque.
+  { cas: 'en-tête User-Agent piégé', methode: 'GET', chemin: '/locations', entetes: { 'User-Agent': `${SECRET} ${ADRESSE}` }, attendu: 200 },
+  { cas: 'en-tête Host piégé (secret)', methode: 'GET', chemin: '/locations', entetes: { Host: SECRET }, attendu: 400 },
+  { cas: 'en-tête Host piégé (adresse)', methode: 'GET', chemin: '/locations', entetes: { Host: ADRESSE }, attendu: 400 },
+  { cas: 'en-tête X-Forwarded-For piégé', methode: 'GET', chemin: '/locations', entetes: { 'X-Forwarded-For': `${SECRET}, ${ADRESSE}` }, attendu: 200 },
+  { cas: 'en-tête Forwarded piégé', methode: 'GET', chemin: '/locations', entetes: { Forwarded: `for="${SECRET}", for="${ADRESSE}"` }, attendu: 200 },
 ];
 
 /** Lignes que ces requêtes doivent ajouter aux journaux, et pas une de plus. */
@@ -80,6 +94,7 @@ function envoyer(r) {
   if (r.corps !== undefined) headers['Content-Type'] = r.type ?? 'application/json';
   if (r.accept) headers.Accept = r.accept;
   if (r.autorisation) headers.Authorization = r.autorisation;
+  Object.assign(headers, r.entetes);
   return new Promise((resolve, reject) => {
     const req = http.request({
       host: '127.0.0.1', port, method: r.methode ?? 'POST', path: r.chemin, headers,

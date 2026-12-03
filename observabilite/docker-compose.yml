@@ -21,7 +21,9 @@ name: velos
 
 services:
   collector:
-    image: otel/opentelemetry-collector:0.162.0
+    # Distribution « contrib » (étape C3) : elle seule contient le processeur
+    # transform, qui masque les chemins non conformes. Même version que le cœur.
+    image: otel/opentelemetry-collector-contrib:0.162.0
     container_name: velos-collector
     command: ["--config=/etc/otel/config.yaml"]
     volumes:
