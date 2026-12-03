@@ -27,9 +27,44 @@ receivers:
           max_age: 7200
 
 processors:
-  # Un seul traitement, et il est justifié : regrouper les spans en lots
-  # réduit le nombre d'envois vers Jaeger. Une seconde au plus d'attente,
-  # pour que la trace apparaisse vite pendant l'essai.
+  # Étape C3 : ce qu'on refuse de transmettre à Jaeger, quel que soit le service.
+  # Le filtre FiltreUrlTelemetrie de chaque service masque déjà un chemin non
+  # conforme, mais Tomcat rejette en 400 certaines URL (%2F, %5C, %00, % seul)
+  # avant tout filtre : l'agent a alors déjà ouvert le span SERVER avec le chemin
+  # brut. On applique donc la même règle ici, au seul endroit où passent tous les
+  # spans.
+  #   - url.path : gardé s'il a la forme d'une route du parc ou des locations
+  #     (mêmes expressions que les deux filtres, réunies), REDACTED sinon ;
+  #   - url.query : aucune route n'a de paramètre, REDACTED dès qu'elle existe ;
+  #   - http.request.method_original : l'agent ne le pose que pour une méthode
+  #     qu'il ne connaît pas (http.request.method vaut alors _OTHER), et il
+  #     recopie ce que l'appelant a envoyé : REDACTED dès qu'il existe.
+  #   - trois en-têtes que l'agent recopie en attributs sur le span SERVER, et que
+  #     l'appelant écrit comme il veut : User-Agent (user_agent.original, retiré),
+  #     Host (server.address, gardé seulement pour localhost, 127.0.0.1 ou ::1),
+  #     X-Forwarded-For et Forwarded (client.address, gardé seulement s'il a la
+  #     forme d'une adresse IPv4 ou IPv6). network.peer.address vient de la
+  #     socket, on lui applique la même règle par prudence.
+  # Les spans CLIENT des locations vers le parc gardent server.address=localhost,
+  # et les spans du navigateur ne portent ni url.path ni ces adresses : leur
+  # url.full et leur server.address (localhost) ne sont pas touchés.
+  # Les expressions sont en RE2, ancrées par ^ et $ ; un point s'écrit [.] pour
+  # n'avoir aucune barre inverse à échapper.
+  transform/confidentialite:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - 'set(span.attributes["url.path"], "REDACTED") where span.attributes["url.path"] != nil and not IsMatch(span.attributes["url.path"], "^(/stations(/ST-[A-Z]{2,20}(/(retrait|depot|indice-rotation))?)?|/locations(/L-[0-9]{4,9}(/(restitution|rapport))?)?)$")'
+          - 'set(span.attributes["url.query"], "REDACTED") where span.attributes["url.query"] != nil'
+          - 'set(span.attributes["http.request.method_original"], "REDACTED") where span.attributes["http.request.method_original"] != nil'
+          - 'delete_key(span.attributes, "user_agent.original")'
+          - 'set(span.attributes["server.address"], "REDACTED") where span.attributes["server.address"] != nil and not IsMatch(span.attributes["server.address"], "^(localhost|127[.]0[.]0[.]1|::1)$")'
+          - 'set(span.attributes["client.address"], "REDACTED") where span.attributes["client.address"] != nil and not IsMatch(span.attributes["client.address"], "^([0-9]{1,3}([.][0-9]{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:]*)$")'
+          - 'set(span.attributes["network.peer.address"], "REDACTED") where span.attributes["network.peer.address"] != nil and not IsMatch(span.attributes["network.peer.address"], "^([0-9]{1,3}([.][0-9]{1,3}){3}|[0-9a-fA-F:]*:[0-9a-fA-F:]*)$")'
+
+  # Regrouper les spans en lots réduit le nombre d'envois vers Jaeger. Une
+  # seconde au plus d'attente, pour que la trace apparaisse vite pendant l'essai.
   batch:
     timeout: 1s
 
@@ -52,7 +87,8 @@ service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
+      # Le masquage passe avant le regroupement en lots.
+      processors: [transform/confidentialite, batch]
       exporters: [otlp_grpc/jaeger, debug]
   telemetry:
     logs:

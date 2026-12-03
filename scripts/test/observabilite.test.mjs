@@ -81,7 +81,7 @@ test('compose : images épinglées aux versions du sujet, jamais latest', () => 
     assert.match(image, /:\d+\.\d+\.\d+$/, `${image} doit porter une version x.y.z`);
     assert.ok(!/latest/.test(image));
   }
-  assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'collector', 'image')), 'otel/opentelemetry-collector:0.162.0');
+  assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'collector', 'image')), 'otel/opentelemetry-collector-contrib:0.162.0');
   assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'jaeger', 'image')), 'jaegertracing/jaeger:2.22.0');
 });
 
@@ -130,6 +130,80 @@ test('Collector : le pipeline traces va de otlp à Jaeger en passant par batch',
   assert.ok(sousCles(bloc(COLLECTOR, 'processors')).includes('batch'));
   for (const e of liste(bloc(traces, 'exporters'))) {
     assert.ok(sousCles(bloc(COLLECTOR, 'exporters')).includes(e), `exportateur ${e} déclaré`);
+  }
+});
+
+test('Collector : le processeur transform masque chemin, requête et méthode, avant batch (étape C3)', () => {
+  const traces = bloc(COLLECTOR, 'service', 'pipelines', 'traces');
+  //  Le masquage passe en premier : batch ne regroupe que des spans déjà nettoyés.
+  assert.deepEqual(liste(bloc(traces, 'processors')), ['transform/confidentialite', 'batch']);
+  assert.ok(sousCles(bloc(COLLECTOR, 'processors')).includes('transform/confidentialite'));
+  //  La télémétrie reste limitée aux traces.
+  assert.deepEqual(sousCles(bloc(COLLECTOR, 'service', 'pipelines')), ['traces']);
+  const transform = bloc(COLLECTOR, 'processors', 'transform/confidentialite');
+  assert.equal(valeurEnLigne(bloc(transform, 'error_mode')), 'ignore');
+  const texte = transform.join('\n');
+  assert.match(texte, /context: span/);
+  for (const attribut of ['url.path', 'url.query', 'http.request.method_original']) {
+    assert.ok(texte.includes(`set(span.attributes["${attribut}"], "REDACTED")`), `${attribut} masqué`);
+  }
+  //  Les mêmes routes que les deux filtres FiltreUrlTelemetrie, ancrées.
+  const routes = '^(/stations(/ST-[A-Z]{2,20}(/(retrait|depot|indice-rotation))?)?'
+    + '|/locations(/L-[0-9]{4,9}(/(restitution|rapport))?)?)$';
+  assert.ok(texte.includes(`not IsMatch(span.attributes["url.path"], "${routes}")`));
+});
+
+test('Collector : les routes gardées dans url.path sont exactement celles des services', () => {
+  const routes = new RegExp('^(/stations(/ST-[A-Z]{2,20}(/(retrait|depot|indice-rotation))?)?'
+    + '|/locations(/L-[0-9]{4,9}(/(restitution|rapport))?)?)$');
+  for (const garde of ['/stations', '/stations/ST-COMEDIE', '/stations/ST-GARE/retrait',
+    '/stations/ST-ARCEAUX/depot', '/stations/ST-MOSSON/indice-rotation', '/locations',
+    '/locations/L-0001', '/locations/L-0001/restitution', '/locations/L-10000/rapport']) {
+    assert.ok(routes.test(garde), garde);
+  }
+  for (const masque of ['/stations/Zx9!Vole-Tandem/retrait', '/stations/Zx9!Vole-Tandem%2F/retrait',
+    '/locations/a/../Zx9!Vole-Tandem', '/locations/L-0001%5C', '/stations/camille.rey%40etu.umontpellier.fr',
+    '/stations/st-gare', '/locations/L-0001/rapport/en-plus', '/']) {
+    assert.ok(!routes.test(masque), masque);
+  }
+});
+
+/** L'expression écrite dans la configuration pour un attribut donné, ou null. */
+function expressionDe(attribut) {
+  const texte = bloc(COLLECTOR, 'processors', 'transform/confidentialite').join('\n');
+  const m = new RegExp(`not IsMatch\\(span\\.attributes\\["${attribut.replace(/\./g, '\\.')}"\\], "([^"]+)"\\)`).exec(texte);
+  return m ? new RegExp(m[1]) : null;
+}
+
+test('Collector : les en-têtes recopiés par l\'agent sont retirés ou masqués (étape C3)', () => {
+  const texte = bloc(COLLECTOR, 'processors', 'transform/confidentialite').join('\n');
+  //  User-Agent : retiré entier.
+  assert.ok(texte.includes('delete_key(span.attributes, "user_agent.original")'));
+  for (const attribut of ['server.address', 'client.address', 'network.peer.address']) {
+    assert.ok(texte.includes(`set(span.attributes["${attribut}"], "REDACTED")`), `${attribut} masqué`);
+    assert.ok(expressionDe(attribut), `${attribut} : expression ancrée trouvée`);
+  }
+});
+
+test('Collector : Host ne garde que localhost, 127.0.0.1 ou ::1', () => {
+  const garde = expressionDe('server.address');
+  for (const v of ['localhost', '127.0.0.1', '::1']) assert.ok(garde.test(v), v);
+  for (const v of ['Zx9!Vole-Tandem', 'camille.rey@etu.umontpellier.fr', 'localhost.exemple.fr',
+    '127.0.0.12', 'xlocalhost', '']) {
+    assert.ok(!garde.test(v), v);
+  }
+});
+
+test('Collector : une adresse de client ne passe que si elle a la forme d\'une IP', () => {
+  for (const attribut of ['client.address', 'network.peer.address']) {
+    const garde = expressionDe(attribut);
+    for (const v of ['127.0.0.1', '192.168.1.20', '::1', '0:0:0:0:0:0:0:1', 'fe80::1']) {
+      assert.ok(garde.test(v), `${attribut} ${v}`);
+    }
+    for (const v of ['Zx9!Vole-Tandem', 'camille.rey@etu.umontpellier.fr', 'unknown',
+      '127.0.0.1, Zx9', '1.2.3', '']) {
+      assert.ok(!garde.test(v), `${attribut} ${v}`);
+    }
   }
 });
 
