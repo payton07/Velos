@@ -34,6 +34,8 @@
  */
 import { fileURLToPath } from 'node:url';
 
+import { attendreStabilite } from './lib.mjs';
+
 /** Les tracers que l'agent seul doit produire sur la restitution. */
 export const TRACERS_ATTENDUS = [
   'io.opentelemetry.tomcat-10.0',
@@ -79,7 +81,8 @@ const attributs = (liste) => Object.fromEntries((liste ?? []).map((a) => [a.key,
  * @return [{ traceId, spanId, parentSpanId, nom, genre, service, tracer,
  *           statut, message, debut, fin, attributs, evenements }], debut et fin
  *         en millisecondes, message la description du statut ('' sans elle),
- *         evenements une liste de { nom, attributs }
+ *         evenements une liste de { nom, instant, attributs }, instant en
+ *         millisecondes sur la même base que debut et fin
  */
 export function aplatir(reponseJaeger) {
   const lots = Array.isArray(reponseJaeger) ? reponseJaeger : [reponseJaeger];
@@ -104,7 +107,9 @@ export function aplatir(reponseJaeger) {
             debut: enMs(s.startTimeUnixNano),
             fin: enMs(s.endTimeUnixNano),
             attributs: attributs(s.attributes),
-            evenements: (s.events ?? []).map((e) => ({ nom: e.name, attributs: attributs(e.attributes) })),
+            evenements: (s.events ?? []).map((e) => ({
+              nom: e.name, instant: enMs(e.timeUnixNano), attributs: attributs(e.attributes),
+            })),
           });
         }
       }
@@ -481,20 +486,29 @@ async function principal() {
   const i = args.indexOf('--jaeger');
   const jaeger = i !== -1 && args[i + 1] ? args[i + 1] : 'http://localhost:16686';
 
-  let services;
-  const reponses = [];
-  try {
+  let services = [];
+  let spans;
+  //  Une lecture de Jaeger : les services connus, puis les spans de la dernière heure.
+  //  Le démarrage seul produit une quarantaine de traces : on en demande donc largement
+  //  plus que les sept scénarios.
+  const lire = async () => {
     services = (await lireJson(`${jaeger}/api/v3/services`)).services ?? [];
-    //  Dernière heure ; le démarrage seul produit une quarantaine de traces,
-    //  on en demande donc largement plus que les sept scénarios.
     const min = new Date(Date.now() - 3600_000).toISOString();
     const max = new Date(Date.now() + 60_000).toISOString();
+    const reponses = [];
     for (const nom of services.filter((s) => ['locations', 'parc', SERVICE_FRONTAL].includes(s))) {
       reponses.push(await lireJson(
         `${jaeger}/api/v3/traces?query.service_name=${encodeURIComponent(nom)}` +
           `&query.start_time_min=${min}&query.start_time_max=${max}&query.num_traces=500`,
       ));
     }
+    return dedoublonner(aplatir(reponses));
+  };
+  try {
+    //  Lancé juste après les scénarios, Jaeger n'a pas encore tous leurs spans (ils arrivent
+    //  par lots) : on relit toutes les 500 ms, au plus 10 s, jusqu'à ce que le nombre de
+    //  spans ne bouge plus. Une panne de Jaeger, elle, s'arrête à la première lecture.
+    spans = await attendreStabilite(lire);
   } catch (e) {
     console.error(`Jaeger injoignable sur ${jaeger} : ${e.message}`);
     console.error('La chaîne est-elle lancée ? docker compose -f observabilite/docker-compose.yml up -d');
@@ -502,7 +516,6 @@ async function principal() {
     return;
   }
 
-  const spans = dedoublonner(aplatir(reponses));
   const resultatsB1 = controler({ services, spans });
   const resultatsB2 = controlerB2(spans);
   const resultatsB3 = controlerB3({ services, spans });

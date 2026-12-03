@@ -48,8 +48,8 @@ function span({ trace, id, parent, nom, genre = 1, statut, message, debut = 0, d
     ...(statut === undefined ? {} : { status: { code: statut, ...(message ? { message } : {}) } }),
     attributes: enOtlp(attributs),
     ...(evenements ? {
-      events: evenements.map(({ nom: n, attributs: a = {} }) => ({
-        timeUnixNano: nano(debut), name: n, attributes: enOtlp(a),
+      events: evenements.map(({ nom: n, attributs: a = {}, instant = debut }) => ({
+        timeUnixNano: nano(instant), name: n, attributes: enOtlp(a),
       })),
     } : {}),
   };
@@ -299,15 +299,17 @@ test("inventaire : une ligne par service, tracer et genre, opérations raccourci
 
 //  aplatir, ajouts de B2
 
-test('aplatir : description du statut et événements, avec leurs attributs', () => {
+test('aplatir : description du statut et événements, avec leur instant et leurs attributs', () => {
   const r = lot([{ service: 'parc', tracer: 'hai913i.tp3.parc', spans: [
     span({ trace: 't', id: 'a', nom: 'parc.consolidation_indice', statut: 'STATUS_CODE_ERROR', message: 'station_introuvable',
-      evenements: [{ nom: 'parc.velos_lus', attributs: { 'parc.velos_consolides': 4 } }] }),
+      debut: 10, duree: 20, evenements: [{ nom: 'parc.velos_lus', instant: 18, attributs: { 'parc.velos_consolides': 4 } }] }),
     span({ trace: 't', id: 'b', nom: 'x', attributs: { 'location.montant': 1.05 } }),
   ] }]);
   const [a, b] = aplatir(r);
   assert.equal(a.message, 'station_introuvable');
-  assert.deepEqual(a.evenements, [{ nom: 'parc.velos_lus', attributs: { 'parc.velos_consolides': '4' } }]);
+  //  L'instant est en millisecondes, sur la même base que debut et fin : 8 ms après le début du span.
+  assert.deepEqual(a.evenements, [{ nom: 'parc.velos_lus', instant: a.debut + 8, attributs: { 'parc.velos_consolides': '4' } }]);
+  assert.ok(a.evenements[0].instant > a.debut && a.evenements[0].instant < a.fin);
   assert.equal(b.message, '');
   assert.deepEqual(b.evenements, []);
   assert.equal(b.attributs['location.montant'], 1.05);

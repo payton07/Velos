@@ -46,6 +46,29 @@ export const existe = async (p) => fs.access(p).then(() => true, () => false);
 
 export const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Relit une source jusqu'à ce que son résultat soit stable : utile pour Jaeger, qui
+ * reçoit les spans par lots (l'agent exporte toutes les 200 ms, le Collector toutes les
+ * secondes). On attend `pas` ms avant chaque lecture, au plus `essais` fois, et on
+ * s'arrête dès que `pret` accepte le résultat et que deux lectures de suite ont la même
+ * taille. Une erreur de `lire` remonte à l'appelant.
+ *
+ * @param lire fonction asynchrone qui rend une liste (les spans lus)
+ * @param attendre la fonction d'attente, remplaçable dans un test
+ * @return le dernier résultat lu, stable ou non
+ */
+export async function attendreStabilite(lire, { pas = 500, essais = 20, pret = () => true, attendre = dormir } = {}) {
+  let resultat = [];
+  let precedent = -1;
+  for (let essai = 0; essai < essais; essai += 1) {
+    await attendre(pas);
+    resultat = await lire();
+    if (pret(resultat) && resultat.length === precedent) break;
+    precedent = resultat.length;
+  }
+  return resultat;
+}
+
 /** Teste si quelque chose écoute sur un port local. */
 export function portOccupe(port) {
   return new Promise((resolve) => {
