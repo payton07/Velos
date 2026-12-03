@@ -236,6 +236,80 @@ node resources/verifier-confidentialite.mjs   la sentinelle
 C'est aussi le contrôle à relancer **après** avoir instrumenté : instrumenter ne doit rien changer au comportement.
 Les valeurs attendues sont dans `resources/ATTENDU.md`.
 
+### Les scénarios avec la chaîne, et les scénarios ajoutés (étape C1)
+
+On commence par les 21 contrôles, instrumentation comprise, sur deux services frais :
+
+```
+docker compose -f observabilite/docker-compose.yml up -d
+node scripts/demarrer.mjs parc --agent          (terminal 1)
+node scripts/demarrer.mjs locations --agent     (terminal 2)
+node resources/verifier-fonctionnel.mjs
+```
+
+Puis `Ctrl-C` dans les deux terminaux, et la séquence suivante, **dans cet ordre**.
+On redémarre la chaîne : Jaeger garde les traces en mémoire, et sans cela la liste des traces de `controler-traces.mjs` mêlerait celles de `verifier-fonctionnel.mjs` à celles des sept scénarios.
+
+```
+docker compose -f observabilite/docker-compose.yml down
+docker compose -f observabilite/docker-compose.yml up -d
+rm -rf journaux                                 (sous cmd : rmdir /s /q journaux)
+node scripts/demarrer.mjs parc --agent          (terminal 1)
+node scripts/demarrer.mjs locations --agent     (terminal 2)
+mkdir -p preuves/scenarios preuves/traces preuves/journaux
+node resources/scenarios.mjs > preuves/scenarios/scenarios-fournis.txt
+node scripts/controler-journaux.mjs             (avant les scénarios ajoutés : il compte les sept)
+node scripts/controler-traces.mjs > preuves/traces/controle-traces.txt   (avant aussi, voir plus bas)
+node scripts/scenarios-ajoutes.mjs              (scénarios 8 et 9)
+Ctrl-C dans le terminal 1 (le parc), puis :
+node scripts/scenarios-ajoutes.mjs --parc-arrete   (scénario 10)
+node scripts/demarrer.mjs parc --agent          (terminal 1, relancé)
+node scripts/controler-correlation.mjs
+node resources/verifier-confidentialite.mjs
+cp journaux/*.log preuves/journaux/
+```
+
+Sous `cmd`, `mkdir` ne connaît pas `-p` et `cp` n'existe pas :
+
+```
+mkdir preuves\scenarios preuves\traces preuves\journaux
+copy journaux\*.log preuves\journaux\
+```
+
+Pour arrêter à la fin : `Ctrl-C` dans les deux terminaux, puis `docker compose -f observabilite/docker-compose.yml down`.
+
+Les scénarios 8 à 10 viennent à la suite des sept fournis.
+Chacun a un but d'observation écrit, que `scripts/scenarios-ajoutes.mjs` imprime avec ce qu'il a observé :
+
+| N° | Nom | But d'observation | Signal | Ce qu'il joue | Statuts attendus |
+| -- | --- | ----------------- | ------ | ------------- | ---------------- |
+| 8 | rapport à chaud, sur trois stations | la lenteur du rapport est la même à chaque station, et presque tout son temps est dans `parc.consolidation_indice` (service du parc), et non dans les lectures en base | trace | ouvrir à ST-COMEDIE, ST-ARCEAUX et ST-MOSSON, le rapport de chaque location, puis rendre chaque vélo à sa station de départ | 201 ×3, 200 ×3, 200 ×3 |
+| 9 | restitution refusée par le parc, rattrapée, puis refusée par les locations | un échec à l'étape `depot_parc` causé par le parc, après lequel la location reste en cours et se rend à sa station de départ ; puis un refus causé par le seul service des locations, sans span du parc ; le service en cause se lit dans les mêmes champs, journal et trace | journal, trace | ouvrir à ST-TRIOLET, rendre à ST-PEYROU (hors service), rendre à ST-TRIOLET, rendre encore | 201, 503, 200, 409 |
+| 10 | le parc arrêté | une panne et non un refus : même 503 qu'au scénario 4, mais le parc n'a pas répondu ; le journal le dit en ERROR avec la pile, la trace par une `ConnectException` sur le CLIENT et l'absence de tout span du parc ; pour le rapport, seule la trace le dit | journal, trace | le parc arrêté, ouvrir à ST-COMEDIE, puis le rapport de la dernière location du registre | 503, 503 |
+
+Les scénarios 8 et 9 rendent chaque vélo à sa station de départ : le parc reste comme on l'a trouvé, et on peut les rejouer autant de fois qu'on veut, sur les mêmes services.
+
+Pour chaque requête, le script retrouve sa trace dans Jaeger (celle dont le span SERVER des locations porte la bonne route et commence pendant la requête) et les lignes des deux journaux de même TraceId.
+Il imprime le TraceId, le nombre de spans, la durée de la racine, nos spans du métier et les spans en erreur avec leurs attributs, puis les lignes de journal ; pour un rapport, la durée de `parc.consolidation_indice` et sa part (environ 510 ms sur 520, la durée varie d'une machine à l'autre).
+Il vérifie enfin les statuts et que le but est visible : la consolidation fait au moins 80 % de chaque rapport (8) ; le refus du parc et celui des locations portent chacun leur `service_en_cause` et leur ligne `location.echec`, et le second ne traverse pas le parc (9) ; l'ouverture a sa ligne ERROR `parc_injoignable` avec sa pile et aucun span du parc, le rapport n'a aucune ligne de journal (10).
+Code de sortie : 0 si tout est conforme, 1 sinon, 2 si les services ne sont pas dans l'état demandé (les deux démarrés pour 8 et 9, le parc arrêté et les locations démarrées pour 10), si Jaeger ne répond pas, ou si aucune requête n'a sa trace (Jaeger n'a pas reçu les spans : relancer plus tard ; la sortie conservée n'est alors pas remplacée).
+
+Le scénario 8 est fait pour être joué **après** les sept fournis : le premier rapport sur des services neufs paie en plus le premier appel au dépôt des locations (environ 80 ms).
+Après le scénario 10, relancer le parc : son état repart de zéro, ce qui ne gêne rien, puisqu'aucune location n'est en cours après les scénarios 8 et 9.
+
+`controler-traces.mjs` passe avant les scénarios ajoutés : il contrôle la restitution la plus récente, et après le scénario 9 c'est la restitution refusée (6 spans, sans le parc), qui ne peut pas satisfaire les contrôles B1.
+Ses six contrôles B3 demandent en plus un geste fait dans le navigateur (voir §6) ; sans lui, ils échouent et le script le dit.
+Sa liste des traces de requêtes donne le TraceId de chacun des sept scénarios fournis : sur une chaîne redémarrée, elle compte **9 traces**.
+Avant de jouer, `resources/scenarios.mjs` vérifie que les deux services répondent : un `GET /stations` aux locations (qui appellent le parc, donc une trace sur deux services) et un `GET /stations` au parc (une trace sur un service).
+Viennent ensuite les sept scénarios, une requête et donc une trace chacun, dans l'ordre : `GET /stations` (1), quatre `POST /locations` (2 à 5), le rapport (6) et la restitution (7).
+`demarrer.mjs` ne fait qu'ouvrir une connexion sur le port, sans requête HTTP : il ne laisse aucune trace.
+Les traces écrites au démarrage des services (création des tables, données initiales) n'ont pas de span SERVER : elles sont comptées à part, comme bruit de démarrage.
+Les TraceId des scénarios 8 à 10 sont dans la sortie de `scenarios-ajoutes.mjs`.
+
+Les sorties sont conservées dans `preuves/` : `scenarios/` (les sept fournis, et les fichiers `scenarios-ajoutes.txt` et `scenario-parc-arrete.txt` que le script écrit lui-même, remplacés à chaque exécution), `traces/` et `journaux/`.
+Ce dossier n'est pas versionné : ses TraceId et ses heures changent à chaque exécution.
+Sous PowerShell 5, `>` écrit en UTF-16 : préférer `cmd` ou PowerShell 7 pour les redirections.
+
 ---
 
 ## 8. Tests
@@ -244,7 +318,7 @@ Les valeurs attendues sont dans `resources/ATTENDU.md`.
 mvn -f parc/pom.xml test               29 tests
 mvn -f locations/pom.xml test          69 tests
 cd frontend && npm test                40 tests
-node --test scripts/test/*.test.mjs    99 tests
+node --test scripts/test/*.test.mjs    111 tests
 ```
 
 Les tests des services ne demandent ni réseau ni base externe.
@@ -329,6 +403,11 @@ Si la première requête d'un geste est dans la trace mais pas les suivantes, le
 ### Le navigateur n'exporte rien
 Le Collector doit tourner et publier le port 4318, et répondre au contrôle préalable de l'origine `http://localhost:4200` (bloc `cors` de `observabilite/otel-collector-config.yaml`).
 
+### `controler-journaux.mjs` ou `controler-traces.mjs` échoue après les scénarios ajoutés
+Il compte exactement les événements des sept scénarios fournis : les scénarios 8 à 10 en ajoutent.
+Le lancer avant `scenarios-ajoutes.mjs` (voir §7), ou le relancer sur des journaux vidés et des services frais.
+De même, `controler-traces.mjs` échoue sur les contrôles B1 juste après le scénario 9 : la dernière restitution est alors celle qui a été refusée. Un geste « Rendre » dans le navigateur, ou une nouvelle exécution des sept scénarios, lui redonne une restitution complète.
+
 ### `trace_id` absent du journal
 Le service a été lancé sans `--agent` : c'est l'agent qui fournit le `trace_id` et le `span_id` au journal.
 Si une seule ligne n'en porte pas, elle a été écrite hors de la portée d'un span, par exemple dans le `catch` d'un `try` avec ressource, où la portée est déjà fermée.
@@ -347,8 +426,10 @@ velos-tp3/
 |-- frontend/             interface web Angular (port 4200)
 |   `-- src/app/
 |-- scripts/
-|   |-- demarrer.mjs      demarre un service, au premier plan
-|   `-- lib.mjs           fonctions communes
+|   |-- demarrer.mjs           demarre un service, au premier plan
+|   |-- scenarios-ajoutes.mjs  les scénarios 8 à 10, leurs traces et leurs lignes de journal
+|   `-- lib.mjs                fonctions communes
+|-- preuves/              (produit, non versionné) sorties des scénarios et des contrôles
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
 |-- package.json          trois raccourcis : npm run parc, npm run locations, npm run frontend

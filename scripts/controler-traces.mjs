@@ -15,8 +15,8 @@
  * deux services y sont connus sous nos noms, et que la restitution donne une
  * trace d'au moins 25 spans, qui traverse locations et parc, avec les tracers du conteneur
  * web, du client HTTP, de Spring Data, d'Hibernate et de JDBC. Il imprime
- * ensuite l'inventaire des spans et le nombre de spans de chaque trace de
- * scénario.</p>
+ * ensuite l'inventaire des spans, puis le TraceId et le nombre de spans de
+ * chaque trace de scénario.</p>
  *
  * <p>Étape B2 : il vérifie en plus nos spans manuels (consolidation de l'indice,
  * ouverture, restitution, vérification de l'abonné), leur parent, leurs attributs,
@@ -543,7 +543,8 @@ async function principal() {
   const { scenarios, bruit } = resumerTraces(spans);
   console.log(`\nTraces de requêtes (${scenarios.length}), sans le bruit de démarrage (${bruit} traces sans span SERVER) :`);
   for (const t of scenarios) {
-    console.log(`  ${String(t.spans).padStart(3)} spans  ${t.services} service(s)  ${String(t.code).padEnd(3)}  ` +
+    //  Le TraceId en tête : c'est la seule sortie qui donne celui de chacun des sept scénarios fournis.
+    console.log(`  ${t.traceId}  ${String(t.spans).padStart(3)} spans  ${t.services} service(s)  ${String(t.code).padEnd(3)}  ` +
       `${t.erreurs ? `${t.erreurs} en ERROR  ` : ''}${t.operation}`);
   }
 
