@@ -22,7 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { RACINE, SERVICES, URL_LOCATIONS, appeler, dormir, fichierJournal, portOccupe } from './lib.mjs';
+import { RACINE, SERVICES, URL_LOCATIONS, appeler, attendreStabilite, fichierJournal, portOccupe } from './lib.mjs';
 import { aplatir, dedoublonner, parTrace } from './controler-traces.mjs';
 import { lireLignes } from './controler-journaux.mjs';
 import { ADRESSE, SECRET } from './requetes-hostiles.mjs';
@@ -52,6 +52,9 @@ const rapport = (reference) => ({ methode: 'GET', chemin: `/locations/${encodeUR
 const rendre = (reference, codeStation) => ({
   methode: 'POST', chemin: `/locations/${encodeURIComponent(reference)}/restitution`, corps: { codeStation },
 });
+
+/** Les trois requêtes, fonctions pures de leurs paramètres ; diagnostiquer.mjs les joue aussi. */
+export const REQUETES = { ouvrir, rapport, rendre };
 
 /** La référence lue dans une réponse ; « absente » si l'ouverture a échoué, et la suite le montrera. */
 const ref = (ctx, cle) => ctx[cle] ?? 'absente';
@@ -350,6 +353,32 @@ export function imprimerPas(o) {
   return sortie;
 }
 
+/**
+ * Les spans de la fenêtre des pas joués, lus dans Jaeger.
+ *
+ * <p>L'agent exporte toutes les 200 ms : on interroge Jaeger toutes les 500 ms, au plus
+ * 10 s, jusqu'à ce que chaque pas ait sa trace et que le nombre de spans ne bouge plus.
+ * Une erreur de lecture compte comme une fenêtre vide : c'est l'appelant qui conclut.</p>
+ *
+ * @param pas les pas joués, chacun { debut, fin, route }, debut et fin en millisecondes
+ * @return les spans aplatis et dédoublonnés des traces du service des locations
+ */
+export async function chercherTraces(jaeger, pas) {
+  if (pas.length === 0) return [];
+  const min = new Date(pas[0].debut - 2000).toISOString();
+  const lire = async () => {
+    const max = new Date(Date.now() + 60_000).toISOString();
+    try {
+      const r = await fetch(`${jaeger}/api/v3/traces?query.service_name=locations&query.start_time_min=${min}`
+        + `&query.start_time_max=${max}&query.num_traces=200`, { signal: AbortSignal.timeout(5000) });
+      return r.ok ? dedoublonner(aplatir(await r.json())) : [];
+    } catch {
+      return [];
+    }
+  };
+  return attendreStabilite(lire, { pret: (spans) => pas.every((p) => traceDuPas(spans, p) !== null) });
+}
+
 async function principal() {
   const args = process.argv.slice(2);
   const i = args.indexOf('--jaeger');
@@ -402,26 +431,7 @@ async function principal() {
     joues.push({ scenario, pas });
   }
 
-  //  L'agent exporte toutes les 200 ms : on interroge Jaeger toutes les 500 ms, au plus 10 s,
-  //  jusqu'à ce que chaque pas ait sa trace et que le nombre de spans ne bouge plus.
-  const tous = joues.flatMap((j) => j.pas);
-  const min = new Date(tous[0].debut - 2000).toISOString();
-  let spans = [];
-  let precedent = -1;
-  for (let essai = 0; essai < 20; essai += 1) {
-    await dormir(500);
-    const max = new Date(Date.now() + 60_000).toISOString();
-    try {
-      const r = await fetch(`${jaeger}/api/v3/traces?query.service_name=locations&query.start_time_min=${min}`
-        + `&query.start_time_max=${max}&query.num_traces=200`, { signal: AbortSignal.timeout(5000) });
-      spans = r.ok ? dedoublonner(aplatir(await r.json())) : [];
-    } catch {
-      spans = [];
-    }
-    const trouves = tous.every((p) => traceDuPas(spans, p) !== null);
-    if (trouves && spans.length === precedent) break;
-    precedent = spans.length;
-  }
+  const spans = await chercherTraces(jaeger, joues.flatMap((j) => j.pas));
 
   const lire = (nom) => (fs.existsSync(fichierJournal(nom))
     ? lireLignes(fs.readFileSync(fichierJournal(nom), 'utf8')).lignes : []);
