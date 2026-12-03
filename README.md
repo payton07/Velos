@@ -261,6 +261,7 @@ node resources/scenarios.mjs > preuves/scenarios/scenarios-fournis.txt
 node scripts/controler-journaux.mjs             (avant les scénarios ajoutés : il compte les sept)
 node scripts/controler-traces.mjs > preuves/traces/controle-traces.txt   (avant aussi, voir plus bas)
 node scripts/scenarios-ajoutes.mjs              (scénarios 8 et 9)
+node scripts/diagnostiquer.mjs                  (étape C2, voir plus bas)
 Ctrl-C dans le terminal 1 (le parc), puis :
 node scripts/scenarios-ajoutes.mjs --parc-arrete   (scénario 10)
 node scripts/demarrer.mjs parc --agent          (terminal 1, relancé)
@@ -306,9 +307,77 @@ Viennent ensuite les sept scénarios, une requête et donc une trace chacun, dan
 Les traces écrites au démarrage des services (création des tables, données initiales) n'ont pas de span SERVER : elles sont comptées à part, comme bruit de démarrage.
 Les TraceId des scénarios 8 à 10 sont dans la sortie de `scenarios-ajoutes.mjs`.
 
-Les sorties sont conservées dans `preuves/` : `scenarios/` (les sept fournis, et les fichiers `scenarios-ajoutes.txt` et `scenario-parc-arrete.txt` que le script écrit lui-même, remplacés à chaque exécution), `traces/` et `journaux/`.
+Les sorties sont conservées dans `preuves/` : `scenarios/` (les sept fournis, et les fichiers `scenarios-ajoutes.txt` et `scenario-parc-arrete.txt` que le script écrit lui-même, remplacés à chaque exécution), `traces/`, `journaux/` et `diagnostics/` (étape C2, ci-dessous).
 Ce dossier n'est pas versionné : ses TraceId et ses heures changent à chaque exécution.
 Sous PowerShell 5, `>` écrit en UTF-16 : préférer `cmd` ou PowerShell 7 pour les redirections.
+
+### Diagnostiquer la lenteur et l'échec (étape C2)
+
+`scripts/diagnostiquer.mjs` répond à Q1 (où passe le temps du rapport) et à Q2 (quel service est à l'origine d'un échec) avec des nombres tirés de la télémétrie.
+Il joue des requêtes dont on connaît la réponse, retrouve leur trace dans Jaeger et leurs lignes dans les deux journaux, calcule ses conclusions et dit si elles sont établies.
+
+Depuis une chaîne fraîche :
+
+```
+docker compose -f observabilite/docker-compose.yml up -d
+rm -rf journaux                                 (sous cmd : rmdir /s /q journaux)
+node scripts/demarrer.mjs parc --agent          (terminal 1)
+node scripts/demarrer.mjs locations --agent     (terminal 2)
+node resources/scenarios.mjs                    (d'abord, voir plus bas)
+node scripts/diagnostiquer.mjs
+node scripts/diagnostiquer.mjs --avec-409       (ajoute un refus 409 du parc)
+node examples/lire-trace.mjs --trace <TraceId d'un rapport, lu dans la sortie>
+node resources/verifier-confidentialite.mjs --journaux preuves/diagnostics
+```
+
+Dans la séquence du C1, il vient juste après les scénarios 8 et 9, avant l'arrêt du parc (voir plus haut) ; il rejoue sans rien changer au parc, puisque chaque vélo est rendu à sa station de départ.
+Les sept scénarios passent d'abord pour une raison mesurée : sur des services neufs, le premier rapport paie la première exécution de `LocationJpa.countByCodeDepart` ; les lectures en base y font alors environ 15 à 17 % du rapport au lieu de 1 à 2 %, et le diagnostic refuse de conclure (code 1).
+`lire-trace.mjs` sert de recoupement : sur un rapport, il doit donner la même durée de racine et de `parc.consolidation_indice`.
+La sentinelle parcourt `preuves/diagnostics/` (les `.txt` et les `.json`), puis les spans de Jaeger.
+
+| Cas | Ce qu'il joue | Statuts attendus | Établi si |
+| --- | ------------- | ---------------- | --------- |
+| lenteur (Q1) | ouvrir à ST-COMEDIE et ST-MOSSON, qui n'ont pas le même nombre de vélos (5 et 2 après les sept scénarios, 6 et 2 sur des services neufs), le rapport de chacune, puis rendre chaque vélo à sa station de départ | 201 ×2, 200 ×2, 200 ×2 | pour chaque rapport, la seule opération dominante est `parc.consolidation_indice` et fait au moins 80 % ; les lectures en base (dépôt, ORM et SQL) font moins de 5 % ; aucun enfant de la consolidation ne se termine après `parc.velos_lus` ; la somme des temps propres vaut la racine à 1 ms près ; et le temps après `parc.velos_lus` est le même pour les deux nombres de vélos, à 10 % près |
+| échec causé par le parc (Q2) | ouvrir à ST-PEYROU (hors service) | 503 | l'origine calculée dans la trace est `parc`, comme le `location.service_en_cause` du journal ; `location.echec` et `parc.mouvement_refuse` retrouvent chacune leur span |
+| échec causé par les locations (Q2) | ouvrir avec un mauvais mot de passe | 401 | l'origine est `locations`, comme dans le journal ; `location.echec` retrouve son span |
+| refus du parc, avec `--avec-409` | ouvrir à ST-GARE (sans vélo) | 409 | l'origine est `parc`, alors que le SERVER du parc reste UNSET |
+
+Ce qui est calculé :
+
+- le **temps propre** d'un span : sa durée moins l'union des intervalles de ses enfants, rognés à ses bornes ; il n'est jamais négatif ;
+- la **couche** d'un span, d'après son tracer : `io.opentelemetry.tomcat-10.0` (HTTP serveur, contrôleur compris, car Spring MVC n'a pas de span à lui), `java-http-client` (client HTTP), `spring-data-1.8` (dépôt), `hibernate-6.0` (ORM), `jdbc` (SQL), `hai913i.tp3.*` et l'instrumentation des annotations (métier, span manuel) ;
+- la **répartition** : la somme des temps propres par service et par couche, sous la racine (le premier SERVER des locations) ;
+- les **opérations dominantes** : les spans par temps propre décroissant, jusqu'à cumuler 80 % de la racine ;
+- la **décomposition** de `parc.consolidation_indice` autour de l'instant de son événement `parc.velos_lus` : la lecture, ce qui suit, ses lectures en base, et le nombre d'enfants qui se terminent après l'événement (un enfant à cheval sur l'événement compte) ;
+- la **vue de l'agent seul** : on retire nos spans manuels et on rattache leurs enfants au grand-parent ; la dominante devient alors le SERVER `GET /stations/{code}/indice-rotation` du parc, qui dit où passe le temps mais pas ce que fait le code ;
+- l'**origine d'un échec** : le span en ERROR le plus profond qui n'a aucun descendant en ERROR (le plus tôt à égalité) ; si c'est un CLIENT avec un SERVER enfant d'un autre service, c'est ce service (le cas du 409, où le SERVER du parc reste UNSET mais porte `parc.mouvement_refuse`) ; un CLIENT sans SERVER enfant désigne le service appelé, injoignable ; sinon, le service du span ;
+- les **preuves** d'un échec : chaque ligne `location.echec` et `parc.mouvement_refuse` de la trace, appariée au span de même TraceId et de même SpanId, le service en cause déclaré, l'origine calculée, leur accord, et les enfants de `location.ouverture` dans l'ordre, avec leur statut.
+
+Sur une exécution de référence, chaque rapport dure de 510 à 520 ms environ ; `parc.consolidation_indice` y a 97 à 98 % du temps propre, les lectures en base 1 à 2 % environ, et environ 500 ms s'écoulent après `parc.velos_lus` sans aucun span enfant, avec 5 vélos (ST-COMEDIE après les sept scénarios) comme avec 2 (les durées varient d'une machine à l'autre).
+
+Code de sortie : 0 si les deux conclusions sont établies, 1 sinon, 2 si les services ne sont pas démarrés, si Jaeger ne répond pas, ou s'il n'a la trace d'aucune requête (Collector arrêté : relancer plus tard ; les preuves conservées ne sont alors pas remplacées).
+
+Fichiers produits, remplacés à chaque exécution, dans `preuves/diagnostics/` :
+
+- `lenteur.txt` : les requêtes jouées et leur TraceId, l'arbre de chaque rapport (durée, part, temps propre, couche, service, événements avec leur décalage), la répartition, les dominantes, la décomposition, la vue de l'agent seul, et la conclusion ;
+- `echec.txt` : pour chaque échec, l'arbre, l'origine et sa raison, ce que déclare le journal, les lignes appariées, les enfants de `location.ouverture`, et la conclusion ;
+- `traces/<traceId>.json` : la réponse de Jaeger pour chaque trace analysée, sans les attributs `exception.message` et `exception.stacktrace`.
+
+Rien n'y recopie le corps d'une requête, le message d'une exception ni sa pile : on n'écrit que les attributs du métier, et le script refuse d'écrire si une sortie contenait le mot de passe ou l'adresse du jeu d'essai.
+Le script imprime aussi un résumé, avec le TraceId de chaque requête analysée.
+
+Deux options analysent une trace déjà enregistrée, sans rien jouer ni rien écrire (code 2 si la trace est introuvable) :
+
+```
+node scripts/diagnostiquer.mjs --trace <traceId>
+node scripts/diagnostiquer.mjs --fichier preuves/diagnostics/traces/<traceId>.json
+```
+
+`--fichier` se passe de Jaeger : il relit la réponse conservée, et les journaux s'ils sont là. `--jaeger <url>` donne une autre adresse de Jaeger.
+
+Pour Q3 (combien de locations ouvertes, depuis quelles stations, pour quels montants), le script ne calcule aucun bilan.
+Ce que la télémétrie permet d'en dire : chaque ouverture réussie écrit une ligne `location.ouverte` (référence, station de départ) et chaque restitution une ligne `location.cloturee` (stations, durée, montant), avec les mêmes valeurs sur les spans `location.ouverture` et `location.restitution` ; on peut donc compter et additionner à partir de ces lignes.
+Ce qu'elle ne permet pas de dire : un total sûr dans la durée. Les journaux ne couvrent que ce qui a été écrit depuis qu'on les a vidés, Jaeger perd ses traces à chaque redémarrage de la chaîne, et compter des lignes une à une n'est pas une agrégation, ce qui sera le rôle d'une métrique (partie D). Les ouvertures refusées (`location.echec`) ne sont pas des locations et ne se comptent pas.
 
 ---
 
@@ -318,7 +387,7 @@ Sous PowerShell 5, `>` écrit en UTF-16 : préférer `cmd` ou PowerShell 7 pour 
 mvn -f parc/pom.xml test               29 tests
 mvn -f locations/pom.xml test          69 tests
 cd frontend && npm test                40 tests
-node --test scripts/test/*.test.mjs    111 tests
+node --test scripts/test/*.test.mjs    132 tests
 ```
 
 Les tests des services ne demandent ni réseau ni base externe.
@@ -404,9 +473,14 @@ Si la première requête d'un geste est dans la trace mais pas les suivantes, le
 Le Collector doit tourner et publier le port 4318, et répondre au contrôle préalable de l'origine `http://localhost:4200` (bloc `cors` de `observabilite/otel-collector-config.yaml`).
 
 ### `controler-journaux.mjs` ou `controler-traces.mjs` échoue après les scénarios ajoutés
-Il compte exactement les événements des sept scénarios fournis : les scénarios 8 à 10 en ajoutent.
-Le lancer avant `scenarios-ajoutes.mjs` (voir §7), ou le relancer sur des journaux vidés et des services frais.
+Il compte exactement les événements des sept scénarios fournis : les scénarios 8 à 10 en ajoutent, et le diagnostic de l'étape C2 aussi.
+Le lancer avant `scenarios-ajoutes.mjs` et `diagnostiquer.mjs` (voir §7), ou le relancer sur des journaux vidés et des services frais.
 De même, `controler-traces.mjs` échoue sur les contrôles B1 juste après le scénario 9 : la dernière restitution est alors celle qui a été refusée. Un geste « Rendre » dans le navigateur, ou une nouvelle exécution des sept scénarios, lui redonne une restitution complète.
+
+### `diagnostiquer.mjs` rend 1 sur des services neufs
+Le premier rapport après le démarrage paie la première exécution de `LocationJpa.countByCodeDepart` : les lectures en base dépassent alors 5 % du rapport, et la conclusion sur la lenteur n'est pas établie (`lenteur.txt` dit laquelle des conditions manque).
+Jouer d'abord `node resources/scenarios.mjs`, ou relancer le diagnostic une seconde fois.
+S'il rend 2 avec « Jaeger n'a pas reçu les spans », le Collector est arrêté ou en retard : le relancer, puis relancer le diagnostic.
 
 ### `trace_id` absent du journal
 Le service a été lancé sans `--agent` : c'est l'agent qui fournit le `trace_id` et le `span_id` au journal.
@@ -428,8 +502,9 @@ velos-tp3/
 |-- scripts/
 |   |-- demarrer.mjs           demarre un service, au premier plan
 |   |-- scenarios-ajoutes.mjs  les scénarios 8 à 10, leurs traces et leurs lignes de journal
+|   |-- diagnostiquer.mjs      le diagnostic de la lenteur et de l'échec (étape C2)
 |   `-- lib.mjs                fonctions communes
-|-- preuves/              (produit, non versionné) sorties des scénarios et des contrôles
+|-- preuves/              (produit, non versionné) sorties des scénarios, des contrôles et des diagnostics
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
 |-- package.json          trois raccourcis : npm run parc, npm run locations, npm run frontend
