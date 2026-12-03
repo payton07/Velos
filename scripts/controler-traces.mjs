@@ -79,7 +79,8 @@ const attributs = (liste) => Object.fromEntries((liste ?? []).map((a) => [a.key,
  * @return [{ traceId, spanId, parentSpanId, nom, genre, service, tracer,
  *           statut, message, debut, fin, attributs, evenements }], debut et fin
  *         en millisecondes, message la description du statut ('' sans elle),
- *         evenements une liste de { nom, attributs }
+ *         evenements une liste de { nom, instant, attributs }, instant en
+ *         millisecondes sur la même base que debut et fin
  */
 export function aplatir(reponseJaeger) {
   const lots = Array.isArray(reponseJaeger) ? reponseJaeger : [reponseJaeger];
@@ -104,7 +105,9 @@ export function aplatir(reponseJaeger) {
             debut: enMs(s.startTimeUnixNano),
             fin: enMs(s.endTimeUnixNano),
             attributs: attributs(s.attributes),
-            evenements: (s.events ?? []).map((e) => ({ nom: e.name, attributs: attributs(e.attributes) })),
+            evenements: (s.events ?? []).map((e) => ({
+              nom: e.name, instant: enMs(e.timeUnixNano), attributs: attributs(e.attributes),
+            })),
           });
         }
       }
