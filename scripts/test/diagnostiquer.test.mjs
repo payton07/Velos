@@ -8,11 +8,12 @@ import { test } from 'node:test';
 
 import {
   COUCHES, arbre, codeDeSortie, conclureEchec, conclureLenteur, coucheDe, decomposerConsolidation,
-  expurger, analyserLenteur, operationsDominantes, origineEchec, partBase, preuvesEchec,
+  expurger, analyserLenteur, operationsDominantes, origineEchec, partBase, planDesPas, preuvesEchec,
   racineDe, repartition, tempsPropre, vueAgentSeul,
 } from '../diagnostiquer.mjs';
 import { aplatir } from '../controler-traces.mjs';
 import { ROUTES } from '../scenarios-ajoutes.mjs';
+import { ADRESSE, SECRET } from '../requetes-hostiles.mjs';
 
 const TOMCAT = 'io.opentelemetry.tomcat-10.0';
 const CLIENT_HTTP = 'io.opentelemetry.java-http-client';
@@ -332,4 +333,18 @@ test('expurger : la réponse de Jaeger perd exception.message et exception.stack
   const [s] = aplatir(propre);
   assert.deepEqual(s.attributs, { 'code.function': 'verifier' });
   assert.deepEqual(s.evenements, [{ nom: 'exception', instant: 1.5, attributs: { 'exception.type': 'AbonneRefuse' } }]);
+});
+
+test('planDesPas : vélos rendus à leur station de départ, aucun secret dans une URL, le 409 sur option', () => {
+  const ctx = { 'ST-COMEDIE': 'L-0006', 'ST-MOSSON': 'L-0007' };
+  const { lenteur, echec } = planDesPas();
+  const ouvertures = lenteur.filter((p) => p.route === ROUTES.ouvrir).map((p) => p.requete(ctx).corps.codeStation);
+  const rendus = lenteur.filter((p) => p.route === ROUTES.rendre).map((p) => p.requete(ctx).corps.codeStation);
+  assert.deepEqual(rendus, ouvertures);
+  assert.deepEqual(echec.map((p) => [p.attendu, p.serviceAttendu]), [[503, 'parc'], [401, 'locations']]);
+  assert.deepEqual(planDesPas(true).echec.map((p) => p.attendu), [503, 401, 409]);
+  for (const p of [...lenteur, ...planDesPas(true).echec]) {
+    const { chemin } = p.requete(ctx);
+    assert.ok(!chemin.includes(SECRET) && !chemin.includes(encodeURIComponent(SECRET)) && !chemin.includes(ADRESSE), chemin);
+  }
 });

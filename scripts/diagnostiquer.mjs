@@ -571,3 +571,290 @@ export function expurger(reponse) {
   }
   return copie;
 }
+
+/** Une ouverture avec un mauvais mot de passe : 401, refus du seul service des locations. */
+const ouvrirMauvaisMotDePasse = (codeStation) => ({
+  methode: 'POST', chemin: '/locations', corps: { codeStation, courriel: ADRESSE, motDePasse: 'faux' },
+});
+
+/**
+ * Les deux stations des rapports, qui n'ont pas le même nombre de vélos : deux à ST-MOSSON,
+ * et à ST-COMEDIE cinq après les sept scénarios fournis, six sur des services neufs.
+ */
+export const STATIONS_LENTEUR = ['ST-COMEDIE', 'ST-MOSSON'];
+
+/**
+ * Les pas à jouer. Pour la lenteur : ouvrir à chaque station, le rapport de chacune,
+ * puis rendre chaque vélo à sa station de départ. Pour l'échec : chaque pas porte le
+ * service qu'on attend comme origine.
+ *
+ * @return { lenteur: [..], echec: [..] }, chaque pas { libelle, route, attendu, requete, apres?, station?, serviceAttendu? }
+ */
+export function planDesPas(avec409 = false) {
+  const ref = (ctx, st) => ctx[st] ?? 'absente';
+  const lenteur = [
+    ...STATIONS_LENTEUR.map((st) => ({
+      libelle: () => `ouvrir à ${st}`, route: ROUTES.ouvrir, attendu: 201, requete: () => REQUETES.ouvrir(st),
+      apres: (ctx, reponse) => { ctx[st] = reponse.corps?.reference; },
+    })),
+    ...STATIONS_LENTEUR.map((st) => ({
+      libelle: (ctx) => `rapport ${ref(ctx, st)} (${st})`, route: ROUTES.rapport, attendu: 200, station: st,
+      requete: (ctx) => REQUETES.rapport(ref(ctx, st)),
+    })),
+    ...STATIONS_LENTEUR.map((st) => ({
+      libelle: (ctx) => `rendre ${ref(ctx, st)} à ${st}`, route: ROUTES.rendre, attendu: 200,
+      requete: (ctx) => REQUETES.rendre(ref(ctx, st), st),
+    })),
+  ];
+  const echec = [
+    { libelle: () => 'ouvrir à ST-PEYROU (hors service)', route: ROUTES.ouvrir, attendu: 503, serviceAttendu: 'parc',
+      requete: () => REQUETES.ouvrir('ST-PEYROU') },
+    { libelle: () => 'ouvrir avec un mauvais mot de passe', route: ROUTES.ouvrir, attendu: 401, serviceAttendu: 'locations',
+      requete: () => ouvrirMauvaisMotDePasse('ST-COMEDIE') },
+    ...(avec409 ? [{ libelle: () => 'ouvrir à ST-GARE (sans vélo)', route: ROUTES.ouvrir, attendu: 409, serviceAttendu: 'parc',
+      requete: () => REQUETES.ouvrir('ST-GARE') }] : []),
+  ];
+  return { lenteur, echec };
+}
+
+/** Les lignes d'une répartition, d'opérations dominantes et de la vue de l'agent seul. */
+function lignesAnalyse(a) {
+  const sortie = [];
+  if (a.repartition) {
+    sortie.push('', `Répartition des temps propres (somme ${fr(a.repartition.somme)} ms pour une racine de ${fr(a.repartition.total)} ms) :`);
+    for (const l of a.repartition.lignes) {
+      sortie.push(`  ${l.service.padEnd(10)} ${l.couche.padEnd(34)} ${`${fr(l.ms)} ms`.padStart(10)}  ${pct(l.part).padStart(7)}  (${l.spans} span(s))`);
+    }
+    sortie.push(`  lectures en base (dépôt, ORM et SQL) : ${pct(a.partBase)}`);
+  }
+  sortie.push('', `Opérations dominantes (cumul jusqu'à ${pct(PART_MINIMUM)}) :`);
+  for (const d of a.dominantes) {
+    sortie.push(`  ${d.nom}  (${d.service}, ${d.genre}, ${d.couche})  propre ${fr(d.propre)} ms  ${pct(d.part)}  cumul ${pct(d.cumul)}`);
+  }
+  if (a.consolidation) {
+    const c = a.consolidation;
+    sortie.push('', `Décomposition de ${CONSOLIDATION} (station ${c.station}, ${c.velosConsolides} vélo(s)) :`,
+      `  total ${fr(c.total)} ms ; lecture jusqu'à ${VELOS_LUS} ${fr(c.lecture)} ms ; après l'événement ${fr(c.apres)} ms`,
+      `  ${c.enfants} enfant(s), ${fr(c.sql)} ms au total ; ${c.enfantsApres} enfant(s) se termine(nt) après l'événement`);
+  }
+  const v = a.agentSeul;
+  if (v?.repartition) {
+    sortie.push('', `Vue de l'agent seul (${v.retires} span(s) manuel(s) retiré(s), enfants rattachés au grand-parent) :`);
+    for (const l of v.repartition.lignes) sortie.push(`  ${l.service.padEnd(10)} ${l.couche.padEnd(34)} ${`${fr(l.ms)} ms`.padStart(10)}  ${pct(l.part).padStart(7)}`);
+    for (const d of v.dominantes) sortie.push(`  dominante : ${d.genre} ${d.nom} (${d.service})  propre ${fr(d.propre)} ms  ${pct(d.part)}`);
+  }
+  return sortie;
+}
+
+/** Les lignes des preuves d'un échec. */
+function lignesPreuves(p) {
+  const sortie = ['', `Origine calculée dans la trace : ${p.origine?.service ?? 'aucune'}`
+    + `${p.origine ? ` (span ${p.origine.span.genre} ${p.origine.span.nom}, ${p.origine.span.spanId})` : ''}`];
+  if (p.origine) sortie.push(`  ${p.origine.raison}`);
+  sortie.push(`Déclaré dans le journal : service_en_cause=${p.serviceDeclare ?? 'absent'}, étape ${p.etape ?? '?'}, motif ${p.motif ?? '?'}`,
+    `Accord journal et trace : ${p.accord ? 'oui' : 'NON'}`, '', 'Lignes de journal de cette trace :');
+  if (p.lignes.length === 0) sortie.push('  aucune');
+  for (const l of p.lignes) {
+    sortie.push(`  ${l.service.padEnd(9)} ${String(l.niveau).padEnd(5)} ${l.message}  span_id=${l.spanId ?? 'absent'}  `
+      + `${attributsEnClair(l.champs)}  ->  ${l.span ? `${l.span.genre} ${l.span.nom} (${l.span.service})` : 'aucun span apparié'}`);
+  }
+  if (p.operation) {
+    sortie.push('', `Enfants de ${p.operation.nom} (${p.operation.statut}${p.operation.message ? ` « ${p.operation.message} »` : ''}), dans l'ordre :`);
+    for (const e of p.enfants) sortie.push(`  ${e.genre.padEnd(8)} ${e.nom.padEnd(40)} ${e.statut.padEnd(5)}  ${e.couche}, ${e.service}`);
+  }
+  return sortie;
+}
+
+/** Lit les deux journaux, s'ils existent. */
+function lireJournaux() {
+  const lire = (nom) => (fs.existsSync(fichierJournal(nom))
+    ? lireLignes(fs.readFileSync(fichierJournal(nom), 'utf8')).lignes : []);
+  return { locations: lire('locations'), parc: lire('parc') };
+}
+
+/** Le diagnostic d'une seule trace, pour --trace et --fichier : lenteur, et origine si un span est en ERROR. */
+function diagnosticUnique(lot, lignes) {
+  const sortie = [`Trace ${lot[0].traceId}, ${lot.length} spans`, '', ...arbre(lot)];
+  if (racineDe(lot)) sortie.push(...lignesAnalyse(analyserLenteur(lot)));
+  if (lot.some((s) => s.statut === 'ERROR')) sortie.push(...lignesPreuves(preuvesEchec(lot, lignes)));
+  return sortie;
+}
+
+async function lireJson(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`Jaeger a répondu ${r.status}`);
+  return r.json();
+}
+
+async function principal() {
+  const args = process.argv.slice(2);
+  const option = (nom) => {
+    const i = args.indexOf(nom);
+    return i !== -1 && args[i + 1] ? args[i + 1] : null;
+  };
+  const jaeger = option('--jaeger') ?? 'http://localhost:16686';
+  const traceDemandee = option('--trace');
+  const fichierDemande = option('--fichier');
+
+  //  Une trace déjà enregistrée : on l'analyse, sans rien jouer ni rien écrire.
+  if (traceDemandee || fichierDemande) {
+    let reponse;
+    try {
+      reponse = fichierDemande ? JSON.parse(fs.readFileSync(fichierDemande, 'utf8'))
+        : await lireJson(`${jaeger}/api/v3/traces/${encodeURIComponent(traceDemandee)}`);
+    } catch (e) {
+      console.error(`${fichierDemande ? `fichier illisible : ${fichierDemande}` : `Jaeger injoignable sur ${jaeger}`} (${e.message})`);
+      process.exitCode = 2;
+      return;
+    }
+    const traces = [...parTrace(dedoublonner(aplatir(reponse ?? {}))).values()];
+    if (traces.length === 0) {
+      console.error(`aucun span dans ${fichierDemande ?? `la trace ${traceDemandee} (inconnue de Jaeger, ou effacée par un redémarrage)`}`);
+      process.exitCode = 2;
+      return;
+    }
+    const lignes = lireJournaux();
+    console.log(traces.flatMap((lot) => [...diagnosticUnique(lot, lignes), '']).join('\n'));
+    return;
+  }
+
+  const etat = etatRequis('normal', {
+    parc: await portOccupe(SERVICES.parc.port),
+    locations: await portOccupe(SERVICES.locations.port),
+  });
+  if (etat) {
+    console.error(etat);
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    const r = await fetch(`${jaeger}/api/v3/services`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error(`statut ${r.status}`);
+  } catch (e) {
+    console.error(`Jaeger injoignable sur ${jaeger} (${e.message}) : docker compose -f observabilite/docker-compose.yml up -d`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const plan = planDesPas(args.includes('--avec-409'));
+  const maintenant = () => performance.timeOrigin + performance.now();
+  const ctx = {};
+  const jouer = async (liste) => {
+    const joues = [];
+    for (const p of liste) {
+      const debut = maintenant();
+      let reponse = { statut: 0, corps: null };
+      try {
+        const { methode, chemin, corps } = p.requete(ctx);
+        reponse = await appeler(`${URL_LOCATIONS}${chemin}`, { methode, corps });
+      } catch (e) {
+        console.error(`  requête impossible (${e.message})`);
+      }
+      const fin = maintenant();
+      p.apres?.(ctx, reponse);
+      joues.push({ ...p, libelle: p.libelle(ctx), statut: reponse.statut, debut, fin });
+    }
+    return joues;
+  };
+  const lenteur = await jouer(plan.lenteur);
+  const echec = await jouer(plan.echec);
+  const tous = [...lenteur, ...echec];
+
+  //  On retrouve chaque trace par la route et la fenêtre de sa requête, puis on relit
+  //  la trace entière par son TraceId : c'est cette réponse qu'on analyse et qu'on conserve.
+  const spans = await chercherTraces(jaeger, tous);
+  for (const p of tous) {
+    const lot = traceDuPas(spans, p);
+    p.traceId = lot?.[0]?.traceId ?? null;
+    p.lot = lot;
+    p.brute = null;
+    if (!p.traceId || !(p.route === ROUTES.rapport || p.serviceAttendu)) continue;
+    try {
+      const reponse = await lireJson(`${jaeger}/api/v3/traces/${p.traceId}`);
+      if (reponse) {
+        p.brute = expurger(reponse);
+        p.lot = dedoublonner(aplatir(p.brute));
+      }
+    } catch {
+      //  On garde les spans de la recherche : la trace y est déjà entière.
+    }
+  }
+  const obs = tous.map((p) => ({ trace: p.lot }));
+  const lignes = lireJournaux();
+
+  const enTete = (titre, pas) => [titre, `exécution du ${new Date().toISOString()}`, '', 'Requêtes jouées :',
+    ...pas.map((p) => `  ${p.libelle.padEnd(40)} ${`${p.statut} (${p.attendu})`.padEnd(10)} ${p.traceId ?? 'trace introuvable'}`)];
+  const statutsOk = (pas) => pas.every((p) => p.statut === p.attendu);
+
+  const rapports = lenteur.filter((p) => p.route === ROUTES.rapport && p.lot)
+    .map((p) => ({ ...analyserLenteur(p.lot), station: p.station, lot: p.lot }));
+  const conclusionLenteur = conclureLenteur(rapports);
+  const lenteurOk = statutsOk(lenteur) && conclusionLenteur.ok;
+  const texteLenteur = [...enTete('Diagnostic de la lenteur du rapport (étape C2, Q1)', lenteur),
+    `  statuts attendus : ${statutsOk(lenteur) ? 'OK' : 'ECHEC'}`];
+  for (const r of rapports) {
+    texteLenteur.push('', `=== Rapport ${r.station}, trace ${r.traceId} ===`, '', ...arbre(r.lot), ...lignesAnalyse(r));
+  }
+  texteLenteur.push('', '=== Conclusion ===', ...conclusionLenteur.phrases);
+
+  const cas = echec.map((p) => ({ ...p, preuves: p.lot ? preuvesEchec(p.lot, lignes) : null }));
+  const conclusionEchec = conclureEchec(cas);
+  const texteEchec = [...enTete('Diagnostic des échecs (étape C2, Q2)', echec)];
+  for (const c of cas.filter((x) => x.lot)) {
+    texteEchec.push('', `=== ${c.libelle}, trace ${c.traceId} ===`, '', ...arbre(c.lot), ...lignesPreuves(c.preuves));
+  }
+  texteEchec.push('', '=== Conclusion ===', ...conclusionEchec.phrases);
+
+  const resume = ['Diagnostic (étape C2)', '', 'Lenteur du rapport :'];
+  for (const r of rapports) {
+    const d = r.dominantes[0];
+    resume.push(`  ${r.station.padEnd(11)} ${r.traceId}  racine ${fr(r.total)} ms  `
+      + `${d ? `dominante ${d.nom} ${pct(d.part)}` : 'aucune dominante'}  base ${pct(r.partBase)}  `
+      + `${r.consolidation ? `vélos ${r.consolidation.velosConsolides}, après lecture ${fr(r.consolidation.apres)} ms` : ''}`);
+  }
+  resume.push(`  ${lenteurOk ? 'établie' : 'NON ÉTABLIE'}`, '', 'Échecs :');
+  for (const c of cas) {
+    resume.push(`  ${c.libelle.padEnd(36)} ${String(c.statut).padEnd(4)} ${c.traceId ?? 'trace introuvable'}  `
+      + `origine ${c.preuves?.origine?.service ?? '?'}, journal ${c.preuves?.serviceDeclare ?? '?'}, `
+      + `${c.preuves?.lignes.filter((l) => l.span).length ?? 0}/${c.preuves?.lignes.length ?? 0} ligne(s) appariée(s)`);
+  }
+  resume.push(`  ${conclusionEchec.ok ? 'établie' : 'NON ÉTABLIE'}`);
+
+  const code = codeDeSortie(obs, (lenteurOk ? 0 : 1) + (conclusionEchec.ok ? 0 : 1));
+  if (code === 2) {
+    //  On n'écrase pas les preuves d'une exécution précédente par une exécution sans traces.
+    console.log(resume.join('\n'));
+    console.error(`Jaeger n'a pas reçu les spans (aucune des ${tous.length} requêtes n'a sa trace), relancer plus tard. `
+      + 'Le Collector tourne-t-il ? Les services ont-ils été démarrés avec --agent ?');
+    process.exitCode = 2;
+    return;
+  }
+
+  const fichiers = new Map([
+    [path.join(DOSSIER_DIAGNOSTICS, 'lenteur.txt'), `${texteLenteur.join('\n')}\n`],
+    [path.join(DOSSIER_DIAGNOSTICS, 'echec.txt'), `${texteEchec.join('\n')}\n`],
+    ...tous.filter((p) => p.brute).map((p) => [path.join(DOSSIER_DIAGNOSTICS, 'traces', `${p.traceId}.json`),
+      `${JSON.stringify(p.brute, null, 2)}\n`]),
+  ]);
+  //  Dernier garde-fou : rien de ce qu'on écrit ne doit contenir le mot de passe ou l'adresse.
+  const sorties = [...fichiers.values(), resume.join('\n')].flatMap((texte) => fuites(texte));
+  if (sorties.length > 0) {
+    console.error(`ECHEC : la sortie contiendrait une donnée saisie (${[...new Set(sorties)].length} motif(s)) ; rien n'est écrit.`);
+    process.exitCode = 1;
+    return;
+  }
+  fs.rmSync(path.join(DOSSIER_DIAGNOSTICS, 'traces'), { recursive: true, force: true });
+  fs.mkdirSync(path.join(DOSSIER_DIAGNOSTICS, 'traces'), { recursive: true });
+  for (const [chemin, texte] of fichiers) fs.writeFileSync(chemin, texte, 'utf8');
+
+  const relatif = (p) => path.relative(RACINE, p).split(path.sep).join('/');
+  resume.push('', code === 0 ? 'OK : les deux conclusions sont établies.' : 'ECHEC : une conclusion au moins n\'est pas établie.',
+    `Sorties conservées dans ${relatif(DOSSIER_DIAGNOSTICS)}/ : lenteur.txt, echec.txt, traces/ (${fichiers.size - 2} trace(s)).`);
+  console.log(resume.join('\n'));
+  process.exitCode = code;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  await principal();
+}
