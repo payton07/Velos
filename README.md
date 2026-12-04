@@ -117,6 +117,7 @@ Voici ce qu'on y a ajouté.
 - **Une chaîne Collector et Jaeger** dans `observabilite/` : les deux JVM exportent en OTLP/gRPC (4317), le navigateur en OTLP/HTTP (4318), et le Collector (distribution contrib 0.162.0) est le seul à parler à Jaeger (16686) ; il masque au passage ce qu'aucun service ne doit publier (voir le tableau plus bas).
 - **La propagation et la corrélation** : un geste du navigateur et toutes les requêtes qu'il entraîne forment une seule trace (`traceparent`, autorisé par le CORS des locations), et chaque ligne de journal porte le `trace_id` et le `span_id` de son span.
 - **Des contrôles et des diagnostics rejouables** dans `scripts/` : un contrôle par point de contrôle, trois scénarios ajoutés (8 à 10), et `diagnostiquer.mjs`, qui répond à Q1 et Q2 avec des nombres tirés des traces (§7).
+- **Une comparaison avant / après du Collector** (bonus D2, §12) : un mode de comparaison, qui ne change pas la configuration de base, et `comparer-collector.mjs`, qui montre sur la même trace ce que le masquage retire ou remplace.
 
 Un changement de comportement est assumé.
 Un code de station **mal formé** (qui ne suit pas `ST-` puis 2 à 20 majuscules) est refusé en **400** par le service des locations, avant d'atteindre le métier, au lieu du 404 que renvoyait le parc : un texte quelconque tapé à cet endroit (un mot de passe, une adresse) ne part ainsi jamais au parc et ne peut finir dans aucun journal.
@@ -148,7 +149,7 @@ C'est pour cela que `requetes-hostiles.mjs` envoie son `Accept` piégé sur une 
 ### Ce qui reste collecté
 
 Ce qui suit a été constaté dans Jaeger après `verifier-fonctionnel.mjs`, `requetes-hostiles.mjs`, les sept scénarios et des requêtes faites à la main (`POST /stations/<mot de passe>%2F/retrait` au parc, `GET /locations/<mot de passe>%5C` et une méthode inventée aux locations, des en-têtes `User-Agent`, `Host`, `X-Forwarded-For` et `Forwarded` piégés avec le mot de passe et l'adresse), en lisant tous les attributs des spans et de leur ressource.
-On le garde pour l'instant, et on y reviendra à l'étape D2.
+On le garde. Le bonus D2 (§12) compare, sur une même trace, ce que l'agent envoie au Collector et ce que Jaeger en garde, et dit ce que ce masquage fait gagner et perdre.
 
 - `client.address` et `network.peer.address`, seulement quand ils ont la forme d'une adresse IP (`127.0.0.1` ; `0:0:0:0:0:0:0:1`, c'est-à-dire `::1`, n'apparaît qu'avec `curl`, qui passe par IPv6), avec le port de l'appelant ; `server.address` seulement quand il vaut `localhost` ou `127.0.0.1`. Ce que les en-têtes piégés y mettaient vaut `REDACTED`, et `user_agent.original` n'existe plus dans Jaeger.
 - sur les spans CLIENT des locations vers le parc : `url.full` (`http://localhost:8081/stations/ST-COMEDIE/retrait`), avec `server.address` et `server.port`. Le chemin y contient un code de station déjà validé par les locations ; le Collector ne touche pas `url.full`, ni côté JVM ni côté navigateur.
@@ -500,8 +501,9 @@ Ce qu'elle ne permet pas de dire : un total sûr dans la durée. Les journaux ne
 | parc | `mvn -f parc/pom.xml test` | 35 |
 | locations | `mvn -f locations/pom.xml test` | 76 |
 | frontal | `cd frontend && npm test -- --watch=false && cd ..` | 40, en 5 fichiers |
-| scripts | `node --test scripts/test/*.test.mjs` | 139 |
+| scripts | `node --test scripts/test/*.test.mjs` | 156 |
 
+Les 156 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 152 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
 Les tests des services ne demandent ni réseau ni base externe.
 `ServiceLocationsTest` n'utilise même pas Spring : le parc y est remplacé par un double de quelques lignes, et l'horloge par une horloge à pas fixe.
 Dans un terminal, `npm test` seul reste en mode surveillance après le premier passage ; `--watch=false` le fait s'arrêter, avec un code de sortie qui dit si les tests passent.
@@ -539,14 +541,14 @@ node resources/verifier-confidentialite.mjs --journaux preuves
 | `mvn -f parc/pom.xml test` | `Tests run: 35, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `mvn -f locations/pom.xml test` | `Tests run: 76, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `npm test -- --watch=false` | `Test Files 5 passed (5)`, `Tests 40 passed (40)` |
-| `node --test scripts/test/*.test.mjs` | `# pass 139`, `# fail 0` |
+| `node --test scripts/test/*.test.mjs` | `# pass 156`, `# fail 0` (sans l'agent : `# pass 152`, `# skipped 4`) |
 | `docker compose ... down`, puis `up -d` | `velos-jaeger` et `velos-collector` démarrés, Jaeger vide |
 | `demarrer.mjs parc --agent`, `locations --agent` | une ligne `demarrage du service ... avec l'agent OpenTelemetry`, puis le service écoute sur 8081 et 8080 |
 | `verifier-fonctionnel.mjs` | `OK : le socle fonctionnel est conforme (21 contrôles).` |
 | `npm start`, puis un geste | la page sur http://localhost:4200 ; « Louer » ouvre une location, « Rendre » la clôt, chacun en une trace sous `velos-frontend` |
 | `requetes-hostiles.mjs` | 22 lignes `OK`, une par requête (dont quatre rejetées par Tomcat en 400 : `%2F`, `%5C` et deux `Host` piégés), puis 2 lignes `OK` pour les journaux, chacun avec une seule ligne ajoutée (`location.echec` motif `abonne_refuse`, `parc.mouvement_refuse` station `inconnue`), et enfin `OK : 22 requêtes hostiles, rien de saisi n'est ressorti.` |
 | `verifier-confidentialite.mjs` | `journaux/locations.log`, `journaux/parc.log`, puis les services `parc` et `locations` de Jaeger, à 0 partout, et `OK : 4 source(s) inspectée(s).` ; après le geste du navigateur, le service `velos-frontend` s'y ajoute (5 sources) |
-| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) |
+| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) |
 
 Le point de contrôle de chaque étape se rejoue avec sa commande :
 
@@ -559,7 +561,8 @@ Le point de contrôle de chaque étape se rejoue avec sa commande :
 | B4 | `node scripts/controler-correlation.mjs` | chaque ligne retrouve son span de même TraceId et de même SpanId (§6) |
 | C1 | `node scripts/scenarios-ajoutes.mjs`, puis `--parc-arrete` | code 0 : statuts conformes et but d'observation visible pour 8, 9 et 10 (§7) |
 | C2 | `node scripts/diagnostiquer.mjs` | code 0 : Q1 et Q2 établies, preuves dans `preuves/diagnostics/` (§7) |
-| C3.2 | les quatre commandes de test ci-dessus | 35, 76, 40 et 139 tests, aucun échec |
+| C3.2 | les quatre commandes de test ci-dessus | 35, 76, 40 et 156 tests, aucun échec |
+| D2 (bonus) | `node scripts/comparer-collector.mjs`, le Collector en mode de comparaison (§12) | code 0 : sur les cinq traces, chaque effet attendu du masquage est observé, le reste est identique, autant de spans des deux côtés ; preuves dans `preuves/collector/` |
 
 Pour finir : `Ctrl-C` dans les terminaux 1, 2 et 3 (le terminal 4 n'a rien qui tourne), puis `docker compose -f observabilite/docker-compose.yml down`.
 
@@ -675,6 +678,13 @@ Le service a été lancé sans `--agent` : c'est l'agent qui fournit le `trace_i
 Si une seule ligne n'en porte pas, elle a été écrite hors de la portée d'un span, par exemple dans le `catch` d'un `try` avec ressource, où la portée est déjà fermée.
 Si `controler-correlation.mjs` échoue parce que des lignes plus anciennes n'en portent pas, vider `journaux/` et redémarrer les services.
 
+### `comparer-collector.mjs` rend 2
+Avec « Rien reçu sur 127.0.0.1:4319 », le Collector est en mode normal : le pipeline `traces/avant` n'existe pas, et l'avant ne peut pas arriver. Activer le mode de comparaison (§12), relancer, puis revenir au mode normal.
+Si le mode est actif et que rien n'arrive quand même, le conteneur n'atteint pas l'adresse d'écoute : sur Docker Desktop (macOS), `host.docker.internal` atteint bien `127.0.0.1` de l'hôte ; ailleurs (sous Linux, ce qu'on n'a pas essayé), relancer avec `--ecoute 0.0.0.0`, qui ouvre le port 4319 sur toutes les interfaces de la machine le temps de la comparaison.
+Avec « impossible d'écouter », le port 4319 est déjà pris, souvent par une comparaison encore en cours.
+Avec « trace(s) absente(s) d'un côté », Jaeger n'avait pas encore rangé la trace au bout de 10 s : relancer.
+Dans tous ces cas, les preuves d'une exécution précédente ne sont pas remplacées.
+
 ---
 
 ## 11. Arborescence
@@ -689,7 +699,9 @@ velos-tp3/
 |   `-- src/app/
 |-- observabilite/
 |   |-- docker-compose.yml          le Collector et Jaeger, images épinglées
-|   `-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger
+|   |-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger
+|   |-- docker-compose.comparaison.yml  bonus D2 : surcharge du seul Collector, mode de comparaison
+|   `-- otel-collector-comparaison.yaml  bonus D2 : pipeline traces/avant, sans masquage, vers le port 4319
 |-- scripts/
 |   |-- demarrer.mjs           demarre un service, au premier plan (--agent : avec l'agent)
 |   |-- demarrer.sh            la même chose, pour sh
@@ -700,12 +712,14 @@ velos-tp3/
 |   |-- controler-correlation.mjs   point de contrôle B4
 |   |-- scenarios-ajoutes.mjs  les scénarios 8 à 10, leurs traces et leurs lignes de journal
 |   |-- diagnostiquer.mjs      le diagnostic de la lenteur et de l'échec (étape C2)
+|   |-- comparer-collector.mjs la même trace avant et après le Collector (bonus D2)
 |   |-- lib.mjs                fonctions communes, dont les options de l'agent
 |   `-- test/                  les tests des scripts (node --test)
 |-- journaux/             (produit, non versionné) parc.log et locations.log, en JSON
 |-- preuves/              (produit, non versionné) sorties des scénarios, des contrôles et des diagnostics
 |   |-- scenarios/  traces/  journaux/
-|   `-- diagnostics/      lenteur.txt, echec.txt, traces/<traceId>.json
+|   |-- diagnostics/      lenteur.txt, echec.txt, traces/<traceId>.json
+|   `-- collector/        comparaison.txt, <traceId>.avant.json, <traceId>.apres.json
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
 |-- package.json          raccourcis : npm run parc, locations, frontend, environnement, test:scripts
@@ -715,3 +729,122 @@ velos-tp3/
 
 `resources/` et `examples/` viennent des deux autres archives (voir §0) ;
 `starter.zip` ne les contient pas.
+
+---
+
+## 12. Bonus : D2, faire travailler le Collector
+
+### Le traitement, et pourquoi il est né en C3
+
+Le traitement est le processeur `transform/confidentialite` de `observabilite/otel-collector-config.yaml`, ajouté à l'étape C3 (§3, « Ce qu'on a choisi de ne pas collecter »).
+Il existe parce que certaines requêtes n'atteignent jamais le filtre `FiltreUrlTelemetrie` des services : Tomcat rejette en 400 un chemin avec `%5C` ou un en-tête `Host` mal formé avant tout filtre de Spring, alors que l'agent a déjà ouvert le span SERVER avec ce que l'appelant a écrit.
+Le Collector est le seul endroit par où passent tous les spans, de tous les services : on y applique donc une règle unique.
+Il retire `user_agent.original`, et remplace par `REDACTED` un `url.path` qui n'a pas la forme d'une route, toute `url.query`, `http.request.method_original`, un `server.address` autre que `localhost`, `127.0.0.1` ou `::1`, et un `client.address` (ou `network.peer.address`) qui n'a pas la forme d'une adresse IP.
+
+D2 n'ajoute pas de second traitement : il montre l'effet de celui-ci sur la même trace, avant et après le Collector, et dit ce qu'il fait gagner et perdre.
+
+### Le mode de comparaison
+
+La configuration de base et `docker-compose.yml` ne changent pas.
+Deux fichiers s'y ajoutent :
+
+- `observabilite/otel-collector-comparaison.yaml`, un fragment que le Collector fusionne avec sa configuration (second `--config`). Il ajoute un pipeline `traces/avant` : même récepteur `otlp`, un processeur `filter/comparaison` qui jette tout span dont le TraceId ne commence pas par `d2d2d2d2` (`error_mode: propagate` : sur une erreur d'évaluation, le lot est refusé au lieu de passer), et un exportateur `otlp_http/avant` vers `http://host.docker.internal:4319`, en JSON, sans compression ni nouvelle tentative. Ni `transform`, ni `batch`, ni export vers Jaeger : c'est l'avant brut.
+- `observabilite/docker-compose.comparaison.yml`, une surcharge du seul service `collector` (même image, même nom de conteneur, mêmes ports), qui lui donne les deux `--config`, monte le fragment, et déclare `host.docker.internal:host-gateway`.
+
+Le récepteur donne une copie de chaque lot aux deux pipelines.
+Comme `transform` modifie les spans, le Collector donne à chaque pipeline sa propre copie : le masquage du pipeline `traces` ne touche pas `traces/avant`, et l'après continue vers Jaeger comme en mode normal.
+Seules les traces jouées par le script, reconnues à leur préfixe, sortent du Collector vers l'hôte : les spans bruts des autres requêtes ne quittent jamais le conteneur.
+On l'a vérifié en mode de comparaison : cinq `GET /locations` sans `traceparent` puis un avec, et le récepteur n'a reçu qu'un lot, les 4 spans de la seule trace préfixée.
+
+`scripts/comparer-collector.mjs` ouvre un récepteur OTLP/HTTP sur `127.0.0.1:4319`, joue cinq requêtes au service des locations, chacune avec un en-tête `traceparent` dont le TraceId commence par `d2d2d2d2`, puis lit l'avant dans ce qu'il a reçu et l'après dans l'API v3 de Jaeger, par TraceId.
+Les valeurs piégées sont factices (`navigateur-factice/1.0`, `client-factice`, `valeur-factice`, `FACTICE`, `hote_factice`, `origine=demo`) : ni le mot de passe ni l'adresse du jeu d'essai ne passent par ce mode, qui recopie volontairement des spans non masqués sur l'hôte.
+
+| Requête | Statut | Attribut visé | Effet attendu |
+| ------- | ------ | ------------- | ------------- |
+| `GET /locations`, `User-Agent` et `X-Forwarded-For` factices | 200 | `user_agent.original`, `client.address` | retiré, masqué |
+| `GET /locations/valeur-factice%5C` | 400 (Tomcat) | `url.path` | masqué |
+| méthode `FACTICE` sur `/locations` | 405 | `http.request.method_original` | masqué |
+| `GET /locations` avec `Host: hote_factice` | 400 (Tomcat) | `server.address` | masqué |
+| `GET /locations?origine=demo` | 200 | `url.query` | identique : déjà `REDACTED` par le filtre du service |
+
+Pour `Host`, on a pris un nom avec un tiret bas : `hote-factice`, bien formé, passe en 200 ; le tiret bas le fait refuser par Tomcat, ce qui reproduit le cas que seul le Collector voit.
+
+La comparaison se fait span par span (même SpanId) : chaque attribut, puis le nom, le genre, le service, la portée, le statut, le parent, les instants de début et de fin et les événements.
+On ignore ce qui diffère entre la réception directe et Jaeger sans venir du Collector, et qu'on a constaté en comparant les deux JSON : Jaeger trie les attributs, et il ajoute un attribut `@jaeger@warnings` au span dont le parent (celui de notre `traceparent`) n'est pas dans la trace ; le découpage en lots et le champ `flags` ne sont pas lus.
+Les attributs de ressource ne sont pas comparés un à un, puisque le traitement ne touche que les spans ; ils sont dans les deux fichiers JSON conservés, identiques.
+Les tailles sont celles du JSON compact de la seule trace, sans les ajouts de Jaeger, mesurées de la même façon des deux côtés.
+Elles varient de quelques octets d'une exécution à l'autre (le numéro de processus de la JVM, le nom du fil d'exécution de Tomcat, le port de l'appelant n'ont pas toujours le même nombre de chiffres). Elles changent davantage quand l'agent envoie une trace en deux lots : la ressource est alors écrite deux fois, des deux côtés ; on l'a vu sur des services tout juste démarrés, où la première trace `GET /locations` pesait 6003 octets avant et 5918 après, au lieu de 4783 et 4698. L'écart entre l'avant et l'après d'une même trace, lui, ne dépend que des attributs visés (-85 dans les deux cas).
+
+### Commandes
+
+Depuis la racine, la chaîne lancée et les deux services démarrés avec `--agent` (§6) :
+
+```
+# activer le mode de comparaison (seul le Collector est recréé, Jaeger garde ses traces)
+docker compose -f observabilite/docker-compose.yml -f observabilite/docker-compose.comparaison.yml up -d --no-deps collector
+# comparer
+node scripts/comparer-collector.mjs
+# revenir au mode normal
+docker compose -f observabilite/docker-compose.yml up -d --no-deps collector
+# vérifier les preuves
+node resources/verifier-confidentialite.mjs --journaux preuves
+```
+
+Le port 4319 doit être libre.
+Le script rend 0 quand chaque effet attendu est observé, que tous les autres attributs sont identiques, avec autant de spans des deux côtés et aucune fuite ; 1 sinon ; 2 si un service ou Jaeger ne répond pas, si le port 4319 est pris, ou si une trace manque d'un côté (§10).
+Les effets attendus se vérifient sur le span d'entrée de chaque trace (le span SERVER ouvert sous notre `traceparent`) : le même attribut changé sur un autre span est un écart, et un span manquant ou des nombres de spans différents s'impriment en lignes `ECHEC`.
+En code 0 seulement, il écrit `preuves/collector/comparaison.txt` et, par trace, `<traceId>.avant.json` et `<traceId>.apres.json`, après avoir vérifié qu'aucun ne contient le mot de passe ni l'adresse ; en code 1 ou 2, il n'affiche le résultat qu'à l'écran et garde les preuves précédentes. Il rappelle en fin de course la commande de retour au mode normal.
+Sur Docker Desktop (macOS), `host.docker.internal` atteint bien le récepteur ouvert sur `127.0.0.1` : c'est là qu'on l'a essayé.
+Sous Linux, `host-gateway` désigne l'adresse du pont Docker et non `127.0.0.1` : il faudrait alors `--ecoute 0.0.0.0`, ce qu'on n'a pas essayé.
+Le Collector a sa configuration de base dès qu'on est revenu au mode normal : `comparer-collector.mjs` rend alors 2 (« Rien reçu »), et c'est ce qu'on a vérifié.
+
+### Ce qu'on a observé
+
+On a lancé la comparaison deux fois de suite, code 0 les deux fois. Extrait du `comparaison.txt` de la seconde (chaque exécution tire de nouveaux TraceId et remplace le fichier) :
+
+```
+=== en-têtes User-Agent et X-Forwarded-For : GET /locations (User-Agent: navigateur-factice/1.0, X-Forwarded-For: client-factice) ===
+statut 200 (attendu 200)   TraceId d2d2d2d27b6263b229d4fedf69ec202f
+
+  span            attribut             avant                           après         effet
+  GET /locations  client.address       client-factice                  REDACTED      masqué
+  GET /locations  user_agent.original  navigateur-factice/1.0          (absent)      retiré
+  27 autre(s) attribut(s) identique(s) des deux côtés
+  spans : 4 avant, 4 après   taille JSON : 4783 octets avant, 4698 après (-85)
+  OK   user_agent.original retiré
+  OK   client.address masqué
+
+=== chemin rejeté par Tomcat (%5C) : GET /locations/valeur-factice%5C ===
+statut 400 (attendu 400)   TraceId d2d2d2d282680ad299212c583226f009
+
+  span  attribut  avant                           après         effet
+  GET   url.path  /locations/valeur-factice%5C    REDACTED      masqué
+  15 autre(s) attribut(s) identique(s) des deux côtés
+  spans : 2 avant, 2 après   taille JSON : 3026 octets avant, 3006 après (-20)
+  OK   url.path masqué
+
+Total : 13 spans avant, 13 après ; 18039 octets avant, 17931 après.
+```
+
+Les trois autres traces donnent `http.request.method_original` de `FACTICE` à `REDACTED` (3158 puis 3159 octets), `server.address` de `hote_factice` à `REDACTED` (2291 puis 2287 octets), et `url.query` à `REDACTED` des deux côtés (4781 octets des deux côtés).
+
+### Ce que le traitement fait gagner
+
+- **La confidentialité là où aucun service ne peut l'assurer** : sur les deux requêtes rejetées par Tomcat, l'avant porte en clair le chemin et l'en-tête `Host` envoyés ; l'après ne les porte plus. C'est la seule défense pour ces cas, et elle vaut pour les trois services, navigateur compris, sans toucher à leur code.
+- **Rien d'autre ne bouge** : sur les cinq traces, 13 spans de chaque côté, et en dehors des attributs visés, 97 attributs identiques ; noms, parents, statuts et instants sont les mêmes. Le masquage ne casse ni la structure de la trace ni les durées que lit `diagnostiquer.mjs`.
+- **Un peu de volume** : 108 octets de moins sur 18039 (0,6 %), presque tout dû au retrait de `user_agent.original` (85 octets pour une valeur de 22 caractères ; le gain croît avec la longueur de l'en-tête). Remplacer une valeur par `REDACTED` peut aussi coûter un octet (`FACTICE`, 7 caractères). Le gain de volume est marginal : ce n'est pas la raison du traitement.
+
+### Ce qu'il fait perdre
+
+- **Le client** : sans `user_agent.original`, Jaeger ne dit plus si une requête vient du navigateur, de `curl` ou des scénarios Node.
+- **L'adresse déclarée par un intermédiaire** : un `X-Forwarded-For` qui n'a pas la forme d'une IP devient `REDACTED` ; il reste `network.peer.address`, lue sur la socket (`127.0.0.1` ici), qui ne dit pas qui est derrière un mandataire.
+- **Le détail d'une requête refusée** : pour un chemin non conforme, un `Host` mal formé ou une méthode inventée, on sait qu'il y en a eu un, avec son statut (400, 405), sa route (`/error` pour le 405) et `http.request.method` = `_OTHER`, mais plus ce que l'appelant a écrit. Pour enquêter sur une attaque, il faudrait une autre source, à protéger elle aussi.
+- **Un `url.query` utile** : aucune route n'a de paramètre aujourd'hui ; si l'une en avait un jour, il serait masqué aussi, et la règle serait à revoir.
+
+### Ce qu'il coûte
+
+- **L'image** : `transform` n'existe que dans la distribution contrib ; sur ce poste, `otel/opentelemetry-collector-contrib:0.162.0` pèse 482 Mo, contre 151 Mo pour `otel/opentelemetry-collector:0.162.0` (`docker image ls`).
+- **Une règle à tenir à jour** : les routes gardées dans `url.path` sont écrites deux fois, dans les filtres des services et dans le Collector ; une nouvelle route oubliée dans le Collector sortirait en `REDACTED`. `observabilite.test.mjs` fixe la liste du Collector, mais aucun test ne la confronte au code des filtres : c'est à la main qu'on les garde égales.
+- **Le mode de comparaison lui-même** n'est fait que pour la démonstration : il copie chaque lot dans un second pipeline et évalue le filtre sur chaque span. On ne le laisse pas actif.
+
+La comparaison ne couvre que le service des locations et l'agent Java : le parc et le navigateur passent par le même processeur, mais on ne les a pas comparés ici.
