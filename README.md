@@ -118,6 +118,7 @@ Voici ce qu'on y a ajouté.
 - **La propagation et la corrélation** : un geste du navigateur et toutes les requêtes qu'il entraîne forment une seule trace (`traceparent`, autorisé par le CORS des locations), et chaque ligne de journal porte le `trace_id` et le `span_id` de son span.
 - **Des contrôles et des diagnostics rejouables** dans `scripts/` : un contrôle par point de contrôle, trois scénarios ajoutés (8 à 10), et `diagnostiquer.mjs`, qui répond à Q1 et Q2 avec des nombres tirés des traces (§7).
 - **Une comparaison avant / après du Collector** (bonus D2, §12) : un mode de comparaison, qui ne change pas la configuration de base, et `comparer-collector.mjs`, qui montre sur la même trace ce que le masquage retire ou remplace.
+- **Une métrique** (bonus D3, §13) : la jauge `parc.velos.disponibles`, le nombre de vélos retirables par station, exportée par le parc toutes les 5 s, et `observer-disponibilites.mjs`, qui la lit à la sortie du Collector et la compare à l'API.
 
 Un changement de comportement est assumé.
 Un code de station **mal formé** (qui ne suit pas `ST-` puis 2 à 20 majuscules) est refusé en **400** par le service des locations, avant d'atteindre le métier, au lieu du 404 que renvoyait le parc : un texte quelconque tapé à cet endroit (un mot de passe, une adresse) ne part ainsi jamais au parc et ne peut finir dans aucun journal.
@@ -143,7 +144,7 @@ C'est pour cela que `requetes-hostiles.mjs` envoie son `Accept` piégé sur une 
 | chemin non conforme (`url.path`) | deux défenses, avec les mêmes routes : `FiltreUrlTelemetrie`, dans chaque service, remplace `url.path` par `REDACTED` sur le span SERVER de l'agent quand le chemin n'a pas la forme d'une route du service (`/stations/ST-…` pour le parc, `/locations/L-nnnn…` pour les locations), sans changer ni la requête ni la réponse ; puis le processeur `transform/confidentialite` du Collector applique la même règle à tous les spans | l'agent recopie le chemin reçu tel quel, et `encodeURIComponent` ne code ni `!` ni `-` : un mot de passe mis dans le chemin ressortait en clair dans Jaeger. Tomcat rejette en 400 certaines URL (`%2F`, `%5C`, `%00`, `%` seul) avant tout filtre, alors que l'agent a déjà ouvert le span : seul le Collector les voit | `requetes-hostiles.mjs` (dont deux requêtes rejetées par Tomcat) puis la sentinelle : 0 sur Jaeger ; `FiltreUrlTelemetrieTest` ; `observabilite.test.mjs` |
 | méthode HTTP inventée (`http.request.method_original`) | le Collector la remplace par `REDACTED` dès qu'elle existe | l'agent ne pose cet attribut que pour une méthode qu'il ne connaît pas (`http.request.method` vaut alors `_OTHER`), et il recopie ce que l'appelant a envoyé, par exemple les lettres du mot de passe | dans Jaeger, la méthode inventée donne un span `HTTP /error` en 405, avec `http.request.method` = `_OTHER` et `http.request.method_original` = `REDACTED` |
 | ligne de commande de la JVM, chemin de `java`, nom de la machine | retirés de la ressource par `otel.resource.disabled.keys` | ils contiennent le dossier du compte et le nom du poste, et ne servent à aucune question | aucun `process.command_line`, `process.executable.path` ni `host.name` dans Jaeger |
-| métriques et journaux par OTLP | `otel.metrics.exporter=none` et `otel.logs.exporter=none` ; le navigateur n'exporte que des traces | les journaux sont déjà dans des fichiers, et les métriques viennent à la partie D | le Collector n'a qu'un pipeline `traces` |
+| métriques et journaux par OTLP | `otel.logs.exporter=none` partout ; seul le parc exporte des métriques (`otel.metrics.exporter=otlp`), sans les métriques de la JVM (`otel.instrumentation.runtime-telemetry.enabled=false`) ni exemplaires (`otel.metrics.exemplar.filter=always_off`) ; les locations gardent `otel.metrics.exporter=none` ; le pipeline `metrics` du Collector est une liste blanche : il ne laisse passer que `parc.velos.disponibles`, venue du service `parc` et de la portée `hai913i.tp3.parc`, et seulement les points qui ont pour unique attribut `parc.station`, égal à l'un des six codes du parc ; le navigateur n'exporte que des traces | les journaux sont déjà dans des fichiers ; aucune question ne demande les métriques du pool de connexions, de l'exportateur ou des durées HTTP, que l'agent produit de lui-même ; un exemplaire joindrait à un point le TraceId d'une requête | le Collector a deux pipelines, `traces` et `metrics`, aucun pour les journaux ; dans `docker logs velos-collector`, chaque export de métriques compte `"metrics": 1, "data points": 6` ; `lib-agent.test.mjs`, `observabilite.test.mjs` |
 | bruit | aucune ligne pour un 400, 405, 406 ou 415, et aucun span manuel sur les contrôleurs, les dépôts ni le rapport | le span SERVER de l'agent porte déjà ces statuts, et le rapport est déjà découpé par l'agent autour de `parc.consolidation_indice` | `requetes-hostiles.mjs` : 22 requêtes, une seule ligne ajoutée à chaque journal |
 
 ### Ce qui reste collecté
@@ -229,7 +230,7 @@ cd frontend && npm ci && cd ..
 `npm ci` **et non** `npm install`.
 `npm ci` reconstruit exactement l'arbre décrit par `package-lock.json`.
 
-`mvn clean package` lance aussi les tests de chaque service (35 pour le parc, 76 pour les locations) : la construction échoue si l'un d'eux échoue.
+`mvn clean package` lance aussi les tests de chaque service (44 pour le parc, 76 pour les locations) : la construction échoue si l'un d'eux échoue.
 
 Pour la chaîne d'observabilité, deux commandes de plus, une seule fois : la première télécharge l'agent Java OpenTelemetry à la racine (`opentelemetry-javaagent.jar`, non versionné), la seconde tire les images épinglées du Collector et de Jaeger, puis les démarre.
 
@@ -498,12 +499,12 @@ Ce qu'elle ne permet pas de dire : un total sûr dans la durée. Les journaux ne
 
 | Composant | Commande | Tests |
 | --------- | -------- | ----- |
-| parc | `mvn -f parc/pom.xml test` | 35 |
+| parc | `mvn -f parc/pom.xml test` | 44 |
 | locations | `mvn -f locations/pom.xml test` | 76 |
 | frontal | `cd frontend && npm test -- --watch=false && cd ..` | 40, en 5 fichiers |
-| scripts | `node --test scripts/test/*.test.mjs` | 156 |
+| scripts | `node --test scripts/test/*.test.mjs` | 178 |
 
-Les 156 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 152 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
+Les 178 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 174 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
 Les tests des services ne demandent ni réseau ni base externe.
 `ServiceLocationsTest` n'utilise même pas Spring : le parc y est remplacé par un double de quelques lignes, et l'horloge par une horloge à pas fixe.
 Dans un terminal, `npm test` seul reste en mode surveillance après le premier passage ; `--watch=false` le fait s'arrêter, avec un code de sortie qui dit si les tests passent.
@@ -538,17 +539,17 @@ node resources/verifier-confidentialite.mjs --journaux preuves
 
 | Commande | Résultat attendu |
 | -------- | ---------------- |
-| `mvn -f parc/pom.xml test` | `Tests run: 35, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
+| `mvn -f parc/pom.xml test` | `Tests run: 44, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `mvn -f locations/pom.xml test` | `Tests run: 76, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `npm test -- --watch=false` | `Test Files 5 passed (5)`, `Tests 40 passed (40)` |
-| `node --test scripts/test/*.test.mjs` | `# pass 156`, `# fail 0` (sans l'agent : `# pass 152`, `# skipped 4`) |
+| `node --test scripts/test/*.test.mjs` | `# pass 178`, `# fail 0` (sans l'agent : `# pass 174`, `# skipped 4`) |
 | `docker compose ... down`, puis `up -d` | `velos-jaeger` et `velos-collector` démarrés, Jaeger vide |
 | `demarrer.mjs parc --agent`, `locations --agent` | une ligne `demarrage du service ... avec l'agent OpenTelemetry`, puis le service écoute sur 8081 et 8080 |
 | `verifier-fonctionnel.mjs` | `OK : le socle fonctionnel est conforme (21 contrôles).` |
 | `npm start`, puis un geste | la page sur http://localhost:4200 ; « Louer » ouvre une location, « Rendre » la clôt, chacun en une trace sous `velos-frontend` |
 | `requetes-hostiles.mjs` | 22 lignes `OK`, une par requête (dont quatre rejetées par Tomcat en 400 : `%2F`, `%5C` et deux `Host` piégés), puis 2 lignes `OK` pour les journaux, chacun avec une seule ligne ajoutée (`location.echec` motif `abonne_refuse`, `parc.mouvement_refuse` station `inconnue`), et enfin `OK : 22 requêtes hostiles, rien de saisi n'est ressorti.` |
 | `verifier-confidentialite.mjs` | `journaux/locations.log`, `journaux/parc.log`, puis les services `parc` et `locations` de Jaeger, à 0 partout, et `OK : 4 source(s) inspectée(s).` ; après le geste du navigateur, le service `velos-frontend` s'y ajoute (5 sources) |
-| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) |
+| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) ; après l'observation du §13, `preuves/metriques/disponibilites.txt` aussi (`OK : 27 source(s) inspectée(s).`) |
 
 Le point de contrôle de chaque étape se rejoue avec sa commande :
 
@@ -561,8 +562,9 @@ Le point de contrôle de chaque étape se rejoue avec sa commande :
 | B4 | `node scripts/controler-correlation.mjs` | chaque ligne retrouve son span de même TraceId et de même SpanId (§6) |
 | C1 | `node scripts/scenarios-ajoutes.mjs`, puis `--parc-arrete` | code 0 : statuts conformes et but d'observation visible pour 8, 9 et 10 (§7) |
 | C2 | `node scripts/diagnostiquer.mjs` | code 0 : Q1 et Q2 établies, preuves dans `preuves/diagnostics/` (§7) |
-| C3.2 | les quatre commandes de test ci-dessus | 35, 76, 40 et 156 tests, aucun échec |
+| C3.2 | les quatre commandes de test ci-dessus | 44, 76, 40 et 178 tests, aucun échec |
 | D2 (bonus) | `node scripts/comparer-collector.mjs`, le Collector en mode de comparaison (§12) | code 0 : sur les cinq traces, chaque effet attendu du masquage est observé, le reste est identique, autant de spans des deux côtés ; preuves dans `preuves/collector/` |
+| D3 (bonus) | `node scripts/observer-disponibilites.mjs`, la chaîne lancée et les deux services démarrés avec `--agent` (§13) | code 0 en 40 s environ : à chaque lecture, la jauge égale `velosDisponibles` de `GET /stations` pour les six stations, `ST-MOSSON` passe de 3 à 0 puis revient à 3, la septième ouverture reçoit 409 ; preuve dans `preuves/metriques/disponibilites.txt` |
 
 Pour finir : `Ctrl-C` dans les terminaux 1, 2 et 3 (le terminal 4 n'a rien qui tourne), puis `docker compose -f observabilite/docker-compose.yml down`.
 
@@ -685,6 +687,13 @@ Avec « impossible d'écouter », le port 4319 est déjà pris, souvent par une 
 Avec « trace(s) absente(s) d'un côté », Jaeger n'avait pas encore rangé la trace au bout de 10 s : relancer.
 Dans tous ces cas, les preuves d'une exécution précédente ne sont pas remplacées.
 
+### La jauge n'apparaît pas
+`observer-disponibilites.mjs` rend 2 avec « aucun point de parc.velos.disponibles lu », ou `docker logs velos-collector` ne montre aucune ligne `-> Name: parc.velos.disponibles`.
+Le parc doit tourner avec `--agent` : sans agent, la jauge n'enregistre rien. Il doit aussi venir d'un jar reconstruit après D3 (`mvn -f parc/pom.xml clean package`) ; l'ancien n'a pas de jauge.
+Le Collector ne relit sa configuration qu'au démarrage : après un changement de `otel-collector-config.yaml`, le recréer (`docker compose -f observabilite/docker-compose.yml up -d --force-recreate --no-deps collector`).
+Le premier export part 5 s après le démarrage du parc : attendre quelques secondes avant de lire.
+Si les journaux du Collector montrent `"metrics": 0` ou aucune ligne `Metrics`, le filtre a tout jeté : vérifier que le nom de la jauge, le nom du service, la portée et la liste des six codes n'ont pas changé (une station ajoutée au parc doit être ajoutée au filtre, §13).
+
 ---
 
 ## 11. Arborescence
@@ -699,7 +708,7 @@ velos-tp3/
 |   `-- src/app/
 |-- observabilite/
 |   |-- docker-compose.yml          le Collector et Jaeger, images épinglées
-|   |-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger
+|   |-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger ; liste blanche des métriques (D3)
 |   |-- docker-compose.comparaison.yml  bonus D2 : surcharge du seul Collector, mode de comparaison
 |   `-- otel-collector-comparaison.yaml  bonus D2 : pipeline traces/avant, sans masquage, vers le port 4319
 |-- scripts/
@@ -713,13 +722,15 @@ velos-tp3/
 |   |-- scenarios-ajoutes.mjs  les scénarios 8 à 10, leurs traces et leurs lignes de journal
 |   |-- diagnostiquer.mjs      le diagnostic de la lenteur et de l'échec (étape C2)
 |   |-- comparer-collector.mjs la même trace avant et après le Collector (bonus D2)
+|   |-- observer-disponibilites.mjs la jauge des vélos disponibles, lue dans le Collector (bonus D3)
 |   |-- lib.mjs                fonctions communes, dont les options de l'agent
 |   `-- test/                  les tests des scripts (node --test)
 |-- journaux/             (produit, non versionné) parc.log et locations.log, en JSON
 |-- preuves/              (produit, non versionné) sorties des scénarios, des contrôles et des diagnostics
 |   |-- scenarios/  traces/  journaux/
 |   |-- diagnostics/      lenteur.txt, echec.txt, traces/<traceId>.json
-|   `-- collector/        comparaison.txt, <traceId>.avant.json, <traceId>.apres.json
+|   |-- collector/        comparaison.txt, <traceId>.avant.json, <traceId>.apres.json
+|   `-- metriques/        disponibilites.txt
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
 |-- package.json          raccourcis : npm run parc, locations, frontend, environnement, test:scripts
@@ -848,3 +859,160 @@ Les trois autres traces donnent `http.request.method_original` de `FACTICE` à `
 - **Le mode de comparaison lui-même** n'est fait que pour la démonstration : il copie chaque lot dans un second pipeline et évalue le filtre sur chaque span. On ne le laisse pas actif.
 
 La comparaison ne couvre que le service des locations et l'agent Java : le parc et le navigateur passent par le même processeur, mais on ne les a pas comparés ici.
+
+---
+
+## 13. Bonus : D3, concevoir une métrique
+
+### La question
+
+Combien de vélos peut-on retirer à chaque station, en ce moment, et depuis quand une station est-elle vide ?
+C'est la question de celui qui rééquilibre le parc : il déplace des vélos d'une station pleine vers une station vide, avant que les abonnés ne se heurtent à un refus.
+
+Ni les journaux ni les traces n'y répondent bien :
+
+- les journaux n'ont que les refus : `parc.mouvement_refuse` avec le motif `aucun_velo` dit qu'une station était vide au moment où quelqu'un a essayé, pas depuis quand, et un retrait réussi n'écrit rien dans le journal du parc ;
+- les traces décrivent des requêtes : pour retrouver le stock d'une station, il faudrait rejouer tous les retraits et tous les dépôts depuis le démarrage, et Jaeger perd tout à chaque redémarrage de la chaîne ;
+- `GET /stations` donne l'état d'un instant, quand quelqu'un le demande, et n'en garde aucune suite.
+
+Une jauge par station, exportée à intervalle fixe, donne l'état courant et son évolution, sans attendre qu'une requête échoue.
+
+### Les candidates écartées
+
+| Candidate | Pourquoi on ne l'a pas prise |
+| --------- | ---------------------------- |
+| durée des locations (histogramme) | toutes les locations des scénarios durent moins d'une minute (`duree_minutes=1`) : tout tomberait dans le premier intervalle, et l'histogramme ne dirait rien de plus qu'un compte |
+| nombre de refus par motif | déjà dans les journaux : chaque refus écrit un seul `parc.mouvement_refuse` avec son motif, que `controler-journaux.mjs` compte |
+| durée du rapport | déjà dans les traces : `parc.consolidation_indice` la porte, `diagnostiquer.mjs` la décompose (§7), et l'agent produit déjà `http.server.request.duration` par route |
+
+### L'instrument
+
+`ServiceParc` crée un `LongUpDownCounter` nommé `parc.velos.disponibles`, d'unité `{velo}`, dans la portée `hai913i.tp3.parc` 1.0.0.
+Le `Meter` vient de `ConfigurationTelemetrie`, comme le traceur : sans agent, il n'enregistre rien, et le service se comporte comme avant.
+
+- **valeur de départ** : une fois l'application prête (`ApplicationReadyEvent`, qui arrive après `DonneesInitiales`), `publierDisponibilitesInitiales()` lit en base les vélos retirables de chaque station et les ajoute à la jauge. Un second appel ne fait rien (`AtomicBoolean`).
+- **mouvements** : `-1` juste après un retrait réussi, `+1` juste après un dépôt réussi, sur la station lue en base. Aucun refus ne touche la jauge.
+- **pourquoi un UpDownCounter** : une jauge observée relirait la base à chaque export, six requêtes SQL toutes les 5 s, chacune avec ses spans dans Jaeger. Ici, la base n'est lue qu'une fois, au démarrage, sous un seul span `parc.disponibilites_initiales` : la lecture de départ forme une trace de 22 spans, au lieu de sept traces séparées.
+- **ce qui part** : une somme non monotone, cumulative. Chaque export donne la valeur courante de chaque station.
+
+L'agent du parc exporte en OTLP toutes les 5 s (`INTERVALLE_METRIQUES_MS` dans `scripts/lib.mjs`). Le Collector a un second pipeline, `metrics` : `otlp`, puis `filter/metriques`, puis `batch`, puis `debug/metriques` (verbosity `detailed`), qui écrit chaque point dans `docker logs velos-collector`.
+Aucun stockage de métriques n'est ajouté à la chaîne : Jaeger ne garde que des traces.
+
+```
+filter/metriques:
+  error_mode: propagate
+  metrics:
+    metric:
+      - 'metric.name != "parc.velos.disponibles"'
+      - 'resource.attributes["service.name"] != "parc"'
+      - 'instrumentation_scope.name != "hai913i.tp3.parc"'
+    datapoint:
+      - 'Len(datapoint.attributes) != 1'
+      - 'not IsMatch(datapoint.attributes["parc.station"], "^(ST-ARCEAUX|ST-COMEDIE|ST-GARE|ST-MOSSON|ST-PEYROU|ST-TRIOLET)$")'
+```
+
+Le filtre jette ce qui remplit une condition : toute métrique autre que la jauge, ou qui ne vient pas du service `parc` et de sa portée ; tout point qui n'a pas exactement un attribut ; tout point dont `parc.station` manque ou n'est pas l'un des six codes.
+On l'a vérifié en envoyant nous-mêmes au port 4318 trois points forgés de la jauge, que le filtre doit jeter (voir plus bas).
+`observer-disponibilites.mjs` applique la même règle en lisant : il ne garde que les points de la ressource `service.name=parc`, de la portée `hai913i.tp3.parc`, avec le seul attribut `parc.station`.
+
+### Cardinalité
+
+| Dimension | Valeurs | D'où elles viennent |
+| --------- | ------- | ------------------- |
+| `parc.station` | 6 : `ST-ARCEAUX`, `ST-COMEDIE`, `ST-GARE`, `ST-MOSSON`, `ST-PEYROU`, `ST-TRIOLET` | le code de la station trouvée en base, jamais le code reçu ; un refus ne crée aucun point, donc jamais de `inconnue` |
+
+Une métrique, une dimension, six valeurs : **6 séries par instance du parc**.
+Le nombre de séries suit le nombre de stations en base, et rien d'autre : ni le trafic, ni ce que tape un utilisateur, ni le nombre de vélos ou de locations.
+Ce n'est pas seulement le code du parc qui le garantit : le Collector garde une liste exacte des six codes et un seul attribut par point, ce qui borne la jauge à six séries quoi qu'envoie un service, même un service qui se ferait passer pour le parc avec un autre code ou un attribut en plus.
+Si une station était ajoutée au parc, il faudrait ajouter son code à la liste de `filter/metriques` (et au test qui la fixe dans `observabilite.test.mjs`) : sinon ses points seraient jetés, sans erreur, et elle manquerait à la jauge. Une septième station ferait sept séries.
+On n'a mis aucune dimension sur le vélo, l'abonné ou la location : chacune ferait croître le nombre de séries avec l'activité, et aucune n'aide à rééquilibrer le parc.
+Les attributs de ressource sont ceux des traces (§3, « Ce qui reste collecté ») ; `service.instance.id` change à chaque démarrage du parc, donc un stockage qui garderait l'historique verrait six nouvelles séries par démarrage, et pas davantage.
+
+Ce qu'on a coupé pour ne garder que ces six séries :
+
+- côté agent : les métriques de la JVM (`otel.instrumentation.runtime-telemetry.enabled=false`), les exemplaires (`otel.metrics.exemplar.filter=always_off`), et toute métrique du service des locations (`otel.metrics.exporter=none`) ;
+- côté Collector : la liste blanche ci-dessus (nom, service, portée, un seul attribut, six codes).
+
+On a mesuré une fois ce qui arrive sans la liste blanche, avec une configuration temporaire hors du dépôt, sur un parc qui venait de jouer les sept scénarios : **13 métriques et 26 séries par export**. Sept métriques du pool de connexions (`db.client.connections.*`, 8 séries), quatre de l'exportateur et du traitement des spans de l'agent (`otlp.exporter.seen`, `otlp.exporter.exported`, `processedSpans`, `queueSize`, 6 séries), `http.server.request.duration` (6 séries, une par route, méthode et statut, chacune avec ses intervalles d'histogramme, et une de plus à chaque nouveau statut rencontré), et la jauge (6 séries).
+Avec la liste blanche, chaque export compte `"metrics": 1, "data points": 6`.
+
+### Commandes
+
+Depuis la racine, la chaîne lancée et les deux services démarrés avec `--agent` (§6) :
+
+```
+# les points bruts, dans les journaux du Collector
+docker logs velos-collector 2>&1 | grep -A4 "parc.station"
+# vider ST-MOSSON puis la remplir, et comparer la jauge à l'API
+node scripts/observer-disponibilites.mjs
+```
+
+`observer-disponibilites.mjs` lit la jauge dans `docker logs --since <instant> velos-collector` et garde le dernier point de chaque station.
+Il joue : l'état de départ ; autant d'ouvertures à `ST-MOSSON` qu'elle a de vélos (lu par `GET /stations` du parc), puis une lecture ; une ouverture de plus, qui doit recevoir 409 ; la restitution de chaque vélo à `ST-MOSSON`, puis une lecture.
+Chaque état est tenu 12 s (deux exports et une marge) avant d'être lu. À chaque lecture, il imprime la jauge et `velosDisponibles` station par station, les deux sommes et le nombre de vélos en course.
+Il rend 0 si la jauge égale l'API à chaque lecture, avec 0 puis la valeur de départ pour `ST-MOSSON`, et les statuts attendus ; 1 sinon ; 2 si un service ou le Collector ne répond pas, ou si aucun point de la jauge n'est lu (§10).
+En code 0 seulement, et après avoir vérifié qu'elle ne contient ni le mot de passe ni l'adresse, il écrit sa sortie dans `preuves/metriques/disponibilites.txt`.
+
+Un point, tel que le Collector l'écrit :
+
+```
+Descriptor:
+     -> Name: parc.velos.disponibles
+     -> Description: Vélos retirables à la station, à cet instant
+     -> Unit: {velo}
+     -> DataType: Sum
+     -> IsMonotonic: false
+     -> AggregationTemporality: Cumulative
+NumberDataPoints #0
+Data point attributes:
+     -> parc.station: Str(ST-GARE)
+StartTimestamp: 2026-12-04 20:19:32.729256 +0000 UTC
+Timestamp: 2026-12-04 20:20:10.487046 +0000 UTC
+Value: 0
+```
+
+Et la lecture du milieu de `disponibilites.txt` :
+
+```
+--- ST-MOSSON vidée (3 location(s) ouverte(s)) ---
+  station      jauge   API
+  ST-ARCEAUX       5     5   OK
+  ST-COMEDIE       6     6   OK
+  ST-GARE          0     0   OK
+  ST-MOSSON        0     0   OK
+  ST-PEYROU        5     5   OK   (hors service)
+  ST-TRIOLET       2     2   OK
+  somme : jauge 18, API 18 ; vélos en course depuis l'état de départ : 3
+  OK    ST-MOSSON vaut 0 (attendu 0)
+  OK    une ouverture de plus à ST-MOSSON, refusée par le parc (aucun vélo) : 409 (attendu 409)
+```
+
+### Ce qu'on a observé sur les scénarios
+
+Sur une chaîne et des services frais, on a relevé chaque export où la jauge changeait, en jouant `resources/scenarios.mjs`, puis `scripts/scenarios-ajoutes.mjs`, puis deux fois `observer-disponibilites.mjs` (code 0 les deux fois).
+
+| Moment | ARCEAUX | COMEDIE | GARE | MOSSON | PEYROU | TRIOLET | Somme |
+| ------ | ------- | ------- | ---- | ------ | ------ | ------- | ----- |
+| démarrage | 4 | 7 | 0 | 3 | 5 | 2 | 21 |
+| scénario 2, une location ouverte à `ST-COMEDIE` | 4 | 6 | 0 | 3 | 5 | 2 | 20 |
+| scénario 7, le vélo rendu à `ST-ARCEAUX` | 5 | 6 | 0 | 3 | 5 | 2 | 21 |
+| scénario 8, trois locations en cours pendant les trois rapports | 4 | 5 | 0 | 2 | 5 | 2 | 18 |
+| scénario 8, les trois vélos rendus | 5 | 6 | 0 | 3 | 5 | 2 | 21 |
+| `observer-disponibilites.mjs`, `ST-MOSSON` vidée | 5 | 6 | 0 | 0 | 5 | 2 | 18 |
+| `observer-disponibilites.mjs`, `ST-MOSSON` remplie | 5 | 6 | 0 | 3 | 5 | 2 | 21 |
+
+Ce que la jauge montre :
+
+- **le déséquilibre que les sept scénarios laissent** : un vélo est parti de `ST-COMEDIE` et revenu à `ST-ARCEAUX` ; la somme est la même, la répartition non. Aucune requête ne le demande, et c'est exactement ce qu'il faut savoir pour rééquilibrer.
+- **les refus ne bougent rien** : les scénarios 3 (`ST-GARE`, 409) et 4 (`ST-PEYROU`, 503), et la septième ouverture à `ST-MOSSON`, laissent la jauge telle quelle ; leur trace est dans les journaux et dans Jaeger, pas ici.
+- **une station vide, et depuis quand** : `ST-GARE` vaut 0 à chaque export depuis le démarrage, `ST-MOSSON` à chaque export pendant que ses trois vélos étaient sortis. La suite des exports dit depuis quand, ce qu'aucun journal ne donne.
+- **la jauge et l'API sont d'accord en trafic séquentiel** : à chacune des six lectures des deux exécutions, où les requêtes partent l'une après l'autre, les six stations ont la même valeur des deux côtés. Sous des retraits simultanés, ce n'est plus vrai (limites ci-dessous).
+
+Ses limites, constatées :
+
+- **la station hors service est invisible** : `ST-PEYROU` vaut 5 tout du long, alors que le parc refuse tout retrait (503). La jauge compte les vélos retirables en base, pas ceux qu'un abonné peut prendre ; il faut croiser avec `horsService` de `GET /stations`. Une dimension de plus l'aurait dit, au prix de séries en plus ; l'état hors service ne change jamais ici, on ne l'a pas ajoutée.
+- **un creux de moins de 5 s est invisible** : au scénario 9, `ST-TRIOLET` passe de 2 à 1 puis revient à 2 en une quarantaine de millisecondes (ouverture, rendu refusé à `ST-PEYROU`, rendu à `ST-TRIOLET`) : aucun export ne l'a vu. À l'inverse, on a vu `ST-COMEDIE` à 6 et `ST-ARCEAUX` encore à 4 parce qu'un export est tombé entre le scénario 2 et le scénario 7, à moins d'une seconde d'écart : c'est une chance, pas une garantie. La jauge donne un état toutes les 5 s, pas chaque mouvement : pour les mouvements, il y a les traces.
+- **des retraits simultanés font dériver la jauge** : on a envoyé six `POST /stations/ST-COMEDIE/retrait` en même temps au parc (7 vélos). Les six ont reçu 200, mais pour trois vélos seulement (`V-0006` quatre fois, `V-0007`, `V-0008`) : la jauge, qui compte un `-1` par retrait réussi, est tombée à 1, alors que `GET /stations` en donne 4. Quatre ouvertures simultanées à `ST-ARCEAUX` (4 vélos) par le service des locations ont donné une réponse 201 et trois 500 ; le parc avait pourtant accepté les quatre retraits, et la jauge est tombée à 0, contre 2 dans l'API. La cause n'est pas la jauge : `ServiceParc.retirer` lit le premier vélo disponible puis l'écrit, sans verrou, et deux requêtes peuvent sortir le même vélo. C'est un défaut du code fourni, qu'on n'a pas corrigé ici (le comportement fonctionnel n'est pas l'objet de D3). L'écart entre la jauge et la base est justement ce qui le révèle : en trafic séquentiel, les deux sont égales ; quand elles divergent, des mouvements ont été comptés deux fois.
+- **le filtre borne les séries, pas l'authenticité** : sur cinq points forgés envoyés au port 4318, le Collector a jeté `ST-FAUSSE`, le point avec un attribut `abonne` en plus, celui de `service.name=locations` et celui d'une autre portée ; il a laissé passer le point témoin (`service.name=parc`, portée `hai913i.tp3.parc`, `ST-GARE`, valeur 41). Un émetteur qui imite exactement le parc peut donc fausser une valeur, sans pouvoir ajouter de série : le port 4318 n'a pas d'authentification, comme pour les traces.
+- **un retrait avant la publication de départ** : le port du parc s'ouvre un peu avant `ApplicationReadyEvent`. Un retrait dans cet intervalle serait compté deux fois (une fois dans la lecture en base, une fois en `-1`). On ne l'a pas observé : les scénarios commencent après le démarrage.
+- **la jauge repart de la base à chaque démarrage** : comme la base est en mémoire et recréée, elle repart du parc de départ, et les deux restent d'accord.

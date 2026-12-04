@@ -11,7 +11,9 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { AGENT, RACINE, SERVICES, argumentsJvm, existe, fichierJournal, optionsAgent } from '../lib.mjs';
+import {
+  AGENT, INTERVALLE_METRIQUES_MS, RACINE, SERVICES, argumentsJvm, existe, fichierJournal, optionsAgent,
+} from '../lib.mjs';
 
 /** Valeur d'une propriété système `-Dcle=valeur` dans une liste d'options. */
 const propriete = (options, cle) => {
@@ -36,10 +38,8 @@ for (const nom of ['parc', 'locations']) {
     assert.equal(propriete(o, 'otel.exporter.otlp.protocol'), 'grpc');
   });
 
-  test(`optionsAgent('${nom}') : ni métriques ni journaux exportés`, () => {
-    const o = optionsAgent(nom);
-    assert.equal(propriete(o, 'otel.metrics.exporter'), 'none');
-    assert.equal(propriete(o, 'otel.logs.exporter'), 'none');
+  test(`optionsAgent('${nom}') : aucun journal exporté`, () => {
+    assert.equal(propriete(optionsAgent(nom), 'otel.logs.exporter'), 'none');
   });
 
   test(`optionsAgent('${nom}') : motDePasse et courriel masqués dans les URL`, () => {
@@ -65,6 +65,26 @@ for (const nom of ['parc', 'locations']) {
     assert.ok(!/jaeger/i.test(texte));
   });
 }
+
+test("optionsAgent('parc') : métriques en OTLP toutes les 5 s, sans métriques de la JVM ni exemplaires (D3)", () => {
+  const o = optionsAgent('parc');
+  assert.equal(SERVICES.parc.metriques, true);
+  assert.equal(INTERVALLE_METRIQUES_MS, 5000);
+  assert.equal(propriete(o, 'otel.metrics.exporter'), 'otlp');
+  assert.equal(propriete(o, 'otel.metric.export.interval'), '5000');
+  assert.equal(propriete(o, 'otel.instrumentation.runtime-telemetry.enabled'), 'false');
+  assert.equal(propriete(o, 'otel.metrics.exemplar.filter'), 'always_off');
+});
+
+test("optionsAgent('locations') : ni métriques ni journaux exportés (D3)", () => {
+  const o = optionsAgent('locations');
+  assert.equal(SERVICES.locations.metriques, false);
+  assert.equal(propriete(o, 'otel.metrics.exporter'), 'none');
+  assert.equal(propriete(o, 'otel.logs.exporter'), 'none');
+  for (const cle of ['otel.metric.export.interval', 'otel.metrics.exemplar.filter']) {
+    assert.ok(!o.some((x) => x.startsWith(`-D${cle}=`)), `${cle} sans objet pour les locations`);
+  }
+});
 
 /** Saute le test si un des fichiers manque, avec un message qui le nomme. */
 async function sauterSiAbsent(t, ...fichiers) {

@@ -19,19 +19,27 @@ export const RACINE = path.resolve(
   '..',
 );
 
-/** Les deux services, leur port et le JAR que Maven produit. */
+/**
+ * Les deux services, leur port, le JAR que Maven produit, et s'ils exportent des
+ * métriques : seul le parc en exporte, sa jauge parc.velos.disponibles (bonus D3).
+ */
 export const SERVICES = {
   parc: {
     port: 8081,
     jar: path.join(RACINE, 'parc', 'target', 'parc.jar'),
     module: 'parc',
+    metriques: true,
   },
   locations: {
     port: 8080,
     jar: path.join(RACINE, 'locations', 'target', 'locations.jar'),
     module: 'locations',
+    metriques: false,
   },
 };
+
+/** Intervalle d'export des métriques du parc, en millisecondes (bonus D3). */
+export const INTERVALLE_METRIQUES_MS = 5000;
 
 /** Dossier des journaux des services (un fichier JSON par service). */
 export const DOSSIER_JOURNAUX = path.join(RACINE, 'journaux');
@@ -50,21 +58,28 @@ export const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
  * Relit une source jusqu'à ce que son résultat soit stable : utile pour Jaeger, qui
  * reçoit les spans par lots (l'agent exporte toutes les 200 ms, le Collector toutes les
  * secondes). On attend `pas` ms avant chaque lecture, au plus `essais` fois, et on
- * s'arrête dès que `pret` accepte le résultat et que deux lectures de suite ont la même
- * taille. Une erreur de `lire` remonte à l'appelant.
+ * s'arrête dès que `pret` accepte le résultat et que les `stables` dernières lectures
+ * ont la même taille. Par défaut, trois lectures égales de suite, soit une seconde sans
+ * changement : avec deux, un service dont les spans arrivent dans un lot plus tardif
+ * (le parc, juste après son démarrage) pouvait être lu avant d'être complet. Une erreur
+ * de `lire` remonte à l'appelant.
  *
  * @param lire fonction asynchrone qui rend une liste (les spans lus)
  * @param attendre la fonction d'attente, remplaçable dans un test
  * @return le dernier résultat lu, stable ou non
  */
-export async function attendreStabilite(lire, { pas = 500, essais = 20, pret = () => true, attendre = dormir } = {}) {
+export async function attendreStabilite(lire, {
+  pas = 500, essais = 20, stables = 3, pret = () => true, attendre = dormir,
+} = {}) {
   let resultat = [];
   let precedent = -1;
+  let egales = 0;
   for (let essai = 0; essai < essais; essai += 1) {
     await attendre(pas);
     resultat = await lire();
-    if (pret(resultat) && resultat.length === precedent) break;
+    egales = resultat.length === precedent ? egales + 1 : 1;
     precedent = resultat.length;
+    if (pret(resultat) && egales >= stables) break;
   }
   return resultat;
 }
@@ -123,10 +138,9 @@ export function optionsAgent(nom) {
     //  en http/protobuf vers le port 4318, que le Collector réserve au navigateur.
     '-Dotel.exporter.otlp.endpoint=http://localhost:4317',
     '-Dotel.exporter.otlp.protocol=grpc',
-    //  B1 ne porte que sur les traces : les journaux sont déjà écrits en
-    //  fichiers JSON (A2) et les métriques viendront à la partie D. Sans ces
-    //  deux options, l'agent tenterait de les exporter aussi.
-    '-Dotel.metrics.exporter=none',
+    //  Les journaux sont déjà écrits en fichiers JSON (A2) : l'agent ne les
+    //  exporte pas. Les métriques ne partent que du parc (bonus D3).
+    ...optionsMetriques(nom),
     '-Dotel.logs.exporter=none',
     //  Le processeur de lots de l'agent envoie toutes les 5 s par défaut.
     //  À 200 ms, une trace apparaît dans Jaeger en une demi-seconde environ.
@@ -139,6 +153,26 @@ export function optionsAgent(nom) {
     //  le dossier du compte) et le nom de la machine. Rien de cela ne sert à
     //  répondre aux questions d'exploitation : on ne l'envoie pas.
     '-Dotel.resource.disabled.keys=process.command_args,process.command_line,process.executable.path,host.name',
+  ];
+}
+
+/**
+ * Options de l'agent pour les métriques (bonus D3).
+ *
+ * <p>Le parc exporte en OTLP, par le même point d'entrée que ses spans, toutes les
+ * INTERVALLE_METRIQUES_MS. On coupe les métriques de la JVM (mémoire, ramasse-miettes,
+ * fils d'exécution...), qu'aucune question ne demande, et les exemplaires, qui
+ * joindraient à un point le TraceId d'une requête. Les métriques HTTP et de la base que
+ * l'agent produit encore sont jetées par le Collector, qui ne laisse passer que la
+ * jauge. Le service des locations n'exporte aucune métrique.</p>
+ */
+function optionsMetriques(nom) {
+  if (!SERVICES[nom]?.metriques) return ['-Dotel.metrics.exporter=none'];
+  return [
+    '-Dotel.metrics.exporter=otlp',
+    `-Dotel.metric.export.interval=${INTERVALLE_METRIQUES_MS}`,
+    '-Dotel.instrumentation.runtime-telemetry.enabled=false',
+    '-Dotel.metrics.exemplar.filter=always_off',
   ];
 }
 

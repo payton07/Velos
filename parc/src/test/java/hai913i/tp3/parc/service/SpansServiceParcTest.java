@@ -19,6 +19,7 @@ import hai913i.tp3.parc.depot.ParcDepot;
 import hai913i.tp3.parc.domaine.EtatVelo;
 import hai913i.tp3.parc.domaine.Station;
 import hai913i.tp3.parc.domaine.Velo;
+import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
@@ -108,7 +109,8 @@ class SpansServiceParcTest {
     }
 
     private final Tracer tracer = OTEL.getOpenTelemetry().getTracer("test");
-    private final ServiceParc service = new ServiceParc(new DepotMemoire(), 0, tracer);
+    private final ServiceParc service = new ServiceParc(new DepotMemoire(), 0, tracer,
+            OpenTelemetry.noop().getMeter("test"));
 
     private static SpanData seulSpan() {
         assertThat(OTEL.getSpans()).hasSize(1);
@@ -243,6 +245,17 @@ class SpansServiceParcTest {
         }
 
         assertThat(seulSpan().getEvents()).isEmpty();
+    }
+
+    @Test
+    void la_lecture_initiale_de_la_jauge_forme_un_seul_span() {
+        //  Bonus D3 : les lectures en base du démarrage se rangent sous un seul span,
+        //  et un second appel ne relit rien.
+        service.publierDisponibilitesInitiales();
+        service.publierDisponibilitesInitiales();
+
+        assertThat(seulSpan()).hasName("parc.disponibilites_initiales")
+                .hasAttributes(Attributes.of(AttributeKey.longKey("parc.stations_lues"), 3L));
     }
 
     @Test
