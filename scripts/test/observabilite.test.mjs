@@ -138,8 +138,9 @@ test('Collector : le processeur transform masque chemin, requête et méthode, a
   //  Le masquage passe en premier : batch ne regroupe que des spans déjà nettoyés.
   assert.deepEqual(liste(bloc(traces, 'processors')), ['transform/confidentialite', 'batch']);
   assert.ok(sousCles(bloc(COLLECTOR, 'processors')).includes('transform/confidentialite'));
-  //  La télémétrie reste limitée aux traces.
-  assert.deepEqual(sousCles(bloc(COLLECTOR, 'service', 'pipelines')), ['traces']);
+  //  Le masquage ne vit que dans le pipeline traces (les métriques ont le leur, D3).
+  assert.deepEqual(liste(bloc(COLLECTOR, 'service', 'pipelines', 'metrics', 'processors'))
+    .filter((p) => p.startsWith('transform')), []);
   const transform = bloc(COLLECTOR, 'processors', 'transform/confidentialite');
   assert.equal(valeurEnLigne(bloc(transform, 'error_mode')), 'ignore');
   const texte = transform.join('\n');
@@ -211,6 +212,75 @@ test("Collector : l'export vers Jaeger passe par le réseau interne, jamais par 
   assert.equal(valeurEnLigne(bloc(COLLECTOR, 'exporters', 'otlp_grpc/jaeger', 'endpoint')), 'jaeger:4317');
   const exportateurs = bloc(COLLECTOR, 'exporters').join('\n');
   assert.ok(!/localhost|127\.0\.0\.1/.test(exportateurs));
+});
+
+//  Bonus D3 : un pipeline metrics, qui ne laisse passer que la jauge du parc.
+
+test('Collector : deux pipelines exactement, traces et metrics, aucun pour les journaux (D3)', () => {
+  assert.deepEqual(sousCles(bloc(COLLECTOR, 'service', 'pipelines')).sort(), ['metrics', 'traces']);
+});
+
+test('Collector : le pipeline metrics va de otlp au debug, la liste blanche avant batch (D3)', () => {
+  const metrics = bloc(COLLECTOR, 'service', 'pipelines', 'metrics');
+  assert.deepEqual(liste(bloc(metrics, 'receivers')), ['otlp']);
+  assert.deepEqual(liste(bloc(metrics, 'processors')), ['filter/metriques', 'batch']);
+  assert.deepEqual(liste(bloc(metrics, 'exporters')), ['debug/metriques']);
+  assert.ok(sousCles(bloc(COLLECTOR, 'processors')).includes('filter/metriques'));
+  assert.equal(valeurEnLigne(bloc(COLLECTOR, 'exporters', 'debug/metriques', 'verbosity')), 'detailed');
+  //  Ni masquage de spans, ni Jaeger : Jaeger ne stocke pas de métriques.
+  assert.ok(!metrics.join('\n').includes('transform'));
+  assert.ok(!metrics.join('\n').includes('jaeger'));
+});
+
+/** Les deux conditions du filtre, dans l'ordre : nom de la métrique, puis point. */
+function conditionsDuFiltre() {
+  const filtre = bloc(COLLECTOR, 'processors', 'filter/metriques');
+  return {
+    filtre,
+    metrique: liste(bloc(filtre, 'metrics', 'metric')),
+    point: liste(bloc(filtre, 'metrics', 'datapoint')),
+  };
+}
+
+test('Collector : le filtre ne garde que la jauge, du service parc, de notre portée, et refuse le lot sur une erreur (D3)', () => {
+  const { filtre, metrique } = conditionsDuFiltre();
+  assert.equal(valeurEnLigne(bloc(filtre, 'error_mode')), 'propagate');
+  //  Le filtre jette ce qui remplit une condition : un autre nom, un autre service, une autre portée.
+  assert.deepEqual(metrique, [
+    'metric.name != "parc.velos.disponibles"',
+    'resource.attributes["service.name"] != "parc"',
+    'instrumentation_scope.name != "hai913i.tp3.parc"',
+  ]);
+  //  Aucune autre famille de signaux dans ce filtre.
+  assert.deepEqual(sousCles(filtre).sort(), ['error_mode', 'metrics']);
+});
+
+/** La liste exacte des codes que garde le filtre, lue dans la condition sur parc.station. */
+function codesGardes() {
+  const { point } = conditionsDuFiltre();
+  const conditions = point.filter((c) => c.includes('parc.station'));
+  assert.equal(conditions.length, 1);
+  const m = /^not IsMatch\(datapoint\.attributes\["parc\.station"\], "([^"]+)"\)$/.exec(conditions[0]);
+  assert.ok(m, `condition inattendue : ${conditions[0]}`);
+  return new RegExp(m[1]);
+}
+
+test('Collector : un point ne passe qu\'avec exactement un attribut, parc.station (D3)', () => {
+  const { point } = conditionsDuFiltre();
+  assert.equal(point.length, 2);
+  assert.equal(point[0], 'Len(datapoint.attributes) != 1');
+});
+
+test('Collector : parc.station ne passe que pour les six codes du parc, écrits en toutes lettres (D3)', () => {
+  const garde = codesGardes();
+  assert.equal(garde.source, '^(ST-ARCEAUX|ST-COMEDIE|ST-GARE|ST-MOSSON|ST-PEYROU|ST-TRIOLET)$');
+  for (const v of ['ST-ARCEAUX', 'ST-COMEDIE', 'ST-GARE', 'ST-MOSSON', 'ST-PEYROU', 'ST-TRIOLET']) {
+    assert.ok(garde.test(v), v);
+  }
+  for (const v of ['ST-FAUSSE', 'ST-AILLEURS', 'inconnue', 'ST-ZX9!VOLE', 'st-gare', 'ST-GARES', 'ST-GARE ',
+    'Zx9!Vole-Tandem', '']) {
+    assert.ok(!garde.test(v), v);
+  }
 });
 
 //  Bonus D2 : le mode de comparaison, un fragment de configuration et une surcharge du
