@@ -119,6 +119,7 @@ Voici ce qu'on y a ajouté.
 - **Des contrôles et des diagnostics rejouables** dans `scripts/` : un contrôle par point de contrôle, trois scénarios ajoutés (8 à 10), et `diagnostiquer.mjs`, qui répond à Q1 et Q2 avec des nombres tirés des traces (§7).
 - **Une comparaison avant / après du Collector** (bonus D2, §12) : un mode de comparaison, qui ne change pas la configuration de base, et `comparer-collector.mjs`, qui montre sur la même trace ce que le masquage retire ou remplace.
 - **Une métrique** (bonus D3, §13) : la jauge `parc.velos.disponibles`, le nombre de vélos retirables par station, exportée par le parc toutes les 5 s, et `observer-disponibilites.mjs`, qui la lit à la sortie du Collector et la compare à l'API.
+- **Un second backend, Prometheus** (bonus D4, §14) : le Collector expose la jauge au format de Prometheus sur un port interne (8889), un conteneur `velos-prometheus` la lit toutes les 5 s et la garde en séries temporelles, lisibles sur **http://127.0.0.1:9095** ; `interroger-prometheus.mjs` interroge son API, compare la série à l'API du parc et contrôle ses étiquettes.
 
 Un changement de comportement est assumé.
 Un code de station **mal formé** (qui ne suit pas `ST-` puis 2 à 20 majuscules) est refusé en **400** par le service des locations, avant d'atteindre le métier, au lieu du 404 que renvoyait le parc : un texte quelconque tapé à cet endroit (un mot de passe, une adresse) ne part ainsi jamais au parc et ne peut finir dans aucun journal.
@@ -144,7 +145,7 @@ C'est pour cela que `requetes-hostiles.mjs` envoie son `Accept` piégé sur une 
 | chemin non conforme (`url.path`) | deux défenses, avec les mêmes routes : `FiltreUrlTelemetrie`, dans chaque service, remplace `url.path` par `REDACTED` sur le span SERVER de l'agent quand le chemin n'a pas la forme d'une route du service (`/stations/ST-…` pour le parc, `/locations/L-nnnn…` pour les locations), sans changer ni la requête ni la réponse ; puis le processeur `transform/confidentialite` du Collector applique la même règle à tous les spans | l'agent recopie le chemin reçu tel quel, et `encodeURIComponent` ne code ni `!` ni `-` : un mot de passe mis dans le chemin ressortait en clair dans Jaeger. Tomcat rejette en 400 certaines URL (`%2F`, `%5C`, `%00`, `%` seul) avant tout filtre, alors que l'agent a déjà ouvert le span : seul le Collector les voit | `requetes-hostiles.mjs` (dont deux requêtes rejetées par Tomcat) puis la sentinelle : 0 sur Jaeger ; `FiltreUrlTelemetrieTest` ; `observabilite.test.mjs` |
 | méthode HTTP inventée (`http.request.method_original`) | le Collector la remplace par `REDACTED` dès qu'elle existe | l'agent ne pose cet attribut que pour une méthode qu'il ne connaît pas (`http.request.method` vaut alors `_OTHER`), et il recopie ce que l'appelant a envoyé, par exemple les lettres du mot de passe | dans Jaeger, la méthode inventée donne un span `HTTP /error` en 405, avec `http.request.method` = `_OTHER` et `http.request.method_original` = `REDACTED` |
 | ligne de commande de la JVM, chemin de `java`, nom de la machine | retirés de la ressource par `otel.resource.disabled.keys` | ils contiennent le dossier du compte et le nom du poste, et ne servent à aucune question | aucun `process.command_line`, `process.executable.path` ni `host.name` dans Jaeger |
-| métriques et journaux par OTLP | `otel.logs.exporter=none` partout ; seul le parc exporte des métriques (`otel.metrics.exporter=otlp`), sans les métriques de la JVM (`otel.instrumentation.runtime-telemetry.enabled=false`) ni exemplaires (`otel.metrics.exemplar.filter=always_off`) ; les locations gardent `otel.metrics.exporter=none` ; le pipeline `metrics` du Collector est une liste blanche : il ne laisse passer que `parc.velos.disponibles`, venue du service `parc` et de la portée `hai913i.tp3.parc`, et seulement les points qui ont pour unique attribut `parc.station`, égal à l'un des six codes du parc ; le navigateur n'exporte que des traces | les journaux sont déjà dans des fichiers ; aucune question ne demande les métriques du pool de connexions, de l'exportateur ou des durées HTTP, que l'agent produit de lui-même ; un exemplaire joindrait à un point le TraceId d'une requête | le Collector a deux pipelines, `traces` et `metrics`, aucun pour les journaux ; dans `docker logs velos-collector`, chaque export de métriques compte `"metrics": 1, "data points": 6` ; `lib-agent.test.mjs`, `observabilite.test.mjs` |
+| métriques et journaux par OTLP | `otel.logs.exporter=none` partout ; seul le parc exporte des métriques (`otel.metrics.exporter=otlp`), sans les métriques de la JVM (`otel.instrumentation.runtime-telemetry.enabled=false`) ni exemplaires (`otel.metrics.exemplar.filter=always_off`) ; les locations gardent `otel.metrics.exporter=none` ; le pipeline `metrics` du Collector est une liste blanche : il ne laisse passer que `parc.velos.disponibles`, venue du service `parc` et de la portée `hai913i.tp3.parc`, et seulement les points qui ont pour unique attribut `parc.station`, égal à l'un des six codes du parc ; le navigateur n'exporte que des traces | les journaux sont déjà dans des fichiers ; aucune question ne demande les métriques du pool de connexions, de l'exportateur ou des durées HTTP, que l'agent produit de lui-même ; un exemplaire joindrait à un point le TraceId d'une requête | le Collector a deux pipelines, `traces` et `metrics`, aucun pour les journaux ; dans `docker logs velos-collector`, chaque export de métriques compte `"metrics": 1, "data points": 6` ; Prometheus ne reçoit que ce qui a passé la liste blanche, et `interroger-prometheus.mjs` contrôle chaque étiquette de ses séries (§14) ; `lib-agent.test.mjs`, `observabilite.test.mjs` |
 | bruit | aucune ligne pour un 400, 405, 406 ou 415, et aucun span manuel sur les contrôleurs, les dépôts ni le rapport | le span SERVER de l'agent porte déjà ces statuts, et le rapport est déjà découpé par l'agent autour de `parc.consolidation_indice` | `requetes-hostiles.mjs` : 22 requêtes, une seule ligne ajoutée à chaque journal |
 
 ### Ce qui reste collecté
@@ -179,6 +180,7 @@ Après `requetes-hostiles.mjs`, la sentinelle passe sur les journaux comme sur J
 | Agent Java OpenTelemetry | **2.32.0** (`node resources/telecharger-agent.mjs`) |
 | OpenTelemetry Collector  | **0.162.0**, distribution contrib (image Docker `otel/opentelemetry-collector-contrib` épinglée, pour le processeur `transform`) |
 | Jaeger                   | **2.22.0** (image Docker épinglée)          |
+| Prometheus               | **3.5.0** (image Docker `prom/prometheus:v3.5.0` épinglée, bonus D4) |
 | API OpenTelemetry Java   | **1.66.0** (BOM importé, aligné sur l'agent) · annotations **2.32.0** |
 | `@opentelemetry/api`     | **1.9.1** (version exacte, la 1.10.0 bloquerait le SDK du navigateur) |
 | `@opentelemetry/sdk-trace-web` | **2.12.1** (fournisseur de traces du navigateur) |
@@ -232,7 +234,7 @@ cd frontend && npm ci && cd ..
 
 `mvn clean package` lance aussi les tests de chaque service (44 pour le parc, 76 pour les locations) : la construction échoue si l'un d'eux échoue.
 
-Pour la chaîne d'observabilité, deux commandes de plus, une seule fois : la première télécharge l'agent Java OpenTelemetry à la racine (`opentelemetry-javaagent.jar`, non versionné), la seconde tire les images épinglées du Collector et de Jaeger, puis les démarre.
+Pour la chaîne d'observabilité, deux commandes de plus, une seule fois : la première télécharge l'agent Java OpenTelemetry à la racine (`opentelemetry-javaagent.jar`, non versionné), la seconde tire les images épinglées du Collector, de Jaeger et de Prometheus, puis les démarre.
 
 ```
 node resources/telecharger-agent.mjs
@@ -268,7 +270,7 @@ Sous macOS, Linux et Git Bash, `sh scripts/demarrer.sh parc` fait la même chose
 
 ### Avec la chaîne d'observabilité (étapes B1 à B4)
 
-Le Collector et Jaeger tournent dans Docker ; l'agent OpenTelemetry s'attache aux deux JVM avec `--agent`, et le navigateur exporte ses propres traces.
+Le Collector, Jaeger et Prometheus tournent dans Docker ; l'agent OpenTelemetry s'attache aux deux JVM avec `--agent`, et le navigateur exporte ses propres traces.
 L'ordre reste le même : la chaîne, puis le parc, puis les locations, puis l'interface web.
 
 ```
@@ -295,6 +297,7 @@ node scripts/controler-correlation.mjs
 
 Le Collector écoute sur **4317** (OTLP/gRPC, les deux JVM) et sur **4318** (OTLP/HTTP, le navigateur, avec un CORS limité à `http://localhost:4200`).
 Les traces sont visibles sur **http://localhost:16686**, sous trois services : `parc`, `locations` et `velos-frontend`.
+La jauge du parc est visible dans Prometheus sur **http://127.0.0.1:9095** (bonus D4, §14), qui n'écoute que sur la boucle locale.
 Un clic sur « Louer » ou « Rendre » donne une seule trace, du geste du navigateur jusqu'aux requêtes SQL du parc.
 Les contrôles du point B3 exigent un geste fait dans le navigateur : avec les seuls scénarios, `controler-traces.mjs` échoue et dit quoi faire.
 Pour arrêter : `Ctrl-C` dans les trois terminaux, puis `docker compose -f observabilite/docker-compose.yml down`.
@@ -502,9 +505,9 @@ Ce qu'elle ne permet pas de dire : un total sûr dans la durée. Les journaux ne
 | parc | `mvn -f parc/pom.xml test` | 44 |
 | locations | `mvn -f locations/pom.xml test` | 76 |
 | frontal | `cd frontend && npm test -- --watch=false && cd ..` | 40, en 5 fichiers |
-| scripts | `node --test scripts/test/*.test.mjs` | 178 |
+| scripts | `node --test scripts/test/*.test.mjs` | 201 |
 
-Les 178 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 174 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
+Les 201 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 197 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
 Les tests des services ne demandent ni réseau ni base externe.
 `ServiceLocationsTest` n'utilise même pas Spring : le parc y est remplacé par un double de quelques lignes, et l'horloge par une horloge à pas fixe.
 Dans un terminal, `npm test` seul reste en mode surveillance après le premier passage ; `--watch=false` le fait s'arrêter, avec un code de sortie qui dit si les tests passent.
@@ -542,14 +545,14 @@ node resources/verifier-confidentialite.mjs --journaux preuves
 | `mvn -f parc/pom.xml test` | `Tests run: 44, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `mvn -f locations/pom.xml test` | `Tests run: 76, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `npm test -- --watch=false` | `Test Files 5 passed (5)`, `Tests 40 passed (40)` |
-| `node --test scripts/test/*.test.mjs` | `# pass 178`, `# fail 0` (sans l'agent : `# pass 174`, `# skipped 4`) |
-| `docker compose ... down`, puis `up -d` | `velos-jaeger` et `velos-collector` démarrés, Jaeger vide |
+| `node --test scripts/test/*.test.mjs` | `# pass 201`, `# fail 0` (sans l'agent : `# pass 197`, `# skipped 4`) |
+| `docker compose ... down`, puis `up -d` | `velos-jaeger`, `velos-collector` et `velos-prometheus` démarrés, Jaeger et Prometheus vides |
 | `demarrer.mjs parc --agent`, `locations --agent` | une ligne `demarrage du service ... avec l'agent OpenTelemetry`, puis le service écoute sur 8081 et 8080 |
 | `verifier-fonctionnel.mjs` | `OK : le socle fonctionnel est conforme (21 contrôles).` |
 | `npm start`, puis un geste | la page sur http://localhost:4200 ; « Louer » ouvre une location, « Rendre » la clôt, chacun en une trace sous `velos-frontend` |
 | `requetes-hostiles.mjs` | 22 lignes `OK`, une par requête (dont quatre rejetées par Tomcat en 400 : `%2F`, `%5C` et deux `Host` piégés), puis 2 lignes `OK` pour les journaux, chacun avec une seule ligne ajoutée (`location.echec` motif `abonne_refuse`, `parc.mouvement_refuse` station `inconnue`), et enfin `OK : 22 requêtes hostiles, rien de saisi n'est ressorti.` |
 | `verifier-confidentialite.mjs` | `journaux/locations.log`, `journaux/parc.log`, puis les services `parc` et `locations` de Jaeger, à 0 partout, et `OK : 4 source(s) inspectée(s).` ; après le geste du navigateur, le service `velos-frontend` s'y ajoute (5 sources) |
-| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) ; après l'observation du §13, `preuves/metriques/disponibilites.txt` aussi (`OK : 27 source(s) inspectée(s).`) |
+| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) ; après l'observation du §13, `preuves/metriques/disponibilites.txt` aussi (`OK : 27 source(s) inspectée(s).`) ; après `interroger-prometheus.mjs` (§14), `preuves/metriques/prometheus.txt` et `prometheus-series.json` aussi (`OK : 29 source(s) inspectée(s).`) |
 
 Le point de contrôle de chaque étape se rejoue avec sa commande :
 
@@ -562,9 +565,10 @@ Le point de contrôle de chaque étape se rejoue avec sa commande :
 | B4 | `node scripts/controler-correlation.mjs` | chaque ligne retrouve son span de même TraceId et de même SpanId (§6) |
 | C1 | `node scripts/scenarios-ajoutes.mjs`, puis `--parc-arrete` | code 0 : statuts conformes et but d'observation visible pour 8, 9 et 10 (§7) |
 | C2 | `node scripts/diagnostiquer.mjs` | code 0 : Q1 et Q2 établies, preuves dans `preuves/diagnostics/` (§7) |
-| C3.2 | les quatre commandes de test ci-dessus | 44, 76, 40 et 178 tests, aucun échec |
+| C3.2 | les quatre commandes de test ci-dessus | 44, 76, 40 et 201 tests, aucun échec |
 | D2 (bonus) | `node scripts/comparer-collector.mjs`, le Collector en mode de comparaison (§12) | code 0 : sur les cinq traces, chaque effet attendu du masquage est observé, le reste est identique, autant de spans des deux côtés ; preuves dans `preuves/collector/` |
 | D3 (bonus) | `node scripts/observer-disponibilites.mjs`, la chaîne lancée et les deux services démarrés avec `--agent` (§13) | code 0 en 40 s environ : à chaque lecture, la jauge égale `velosDisponibles` de `GET /stations` pour les six stations, `ST-MOSSON` passe de 3 à 0 puis revient à 3, la septième ouverture reçoit 409 ; preuve dans `preuves/metriques/disponibilites.txt` |
+| D4 (bonus) | `node scripts/interroger-prometheus.mjs`, la chaîne lancée, le parc démarré avec `--agent`, et `observer-disponibilites.mjs` joué moins de dix minutes avant (§14) | code 0 en quelques secondes : la cible `collector` est `up`, `parc_velos_disponibles` égale `GET /stations` pour les six stations, `count` vaut 6 pour une seule instance, la suite de `ST-MOSSON` passe de 3 à 0 puis revient à 3, chaque étiquette est dans la liste blanche ; preuves dans `preuves/metriques/prometheus.txt` et `prometheus-series.json` |
 
 Pour finir : `Ctrl-C` dans les terminaux 1, 2 et 3 (le terminal 4 n'a rien qui tourne), puis `docker compose -f observabilite/docker-compose.yml down`.
 
@@ -584,7 +588,7 @@ node resources/telecharger-agent.mjs
 ```
 
 Puis la séquence « Valider l'ensemble » ci-dessus, à partir de `docker compose ... down`.
-Les ports 8080, 8081, 4200, 4317, 4318 et 16686 doivent être libres : arrêter d'abord une autre copie du projet.
+Les ports 8080, 8081, 4200, 4317, 4318, 9095 et 16686 doivent être libres : arrêter d'abord une autre copie du projet.
 
 ---
 
@@ -694,6 +698,33 @@ Le Collector ne relit sa configuration qu'au démarrage : après un changement d
 Le premier export part 5 s après le démarrage du parc : attendre quelques secondes avant de lire.
 Si les journaux du Collector montrent `"metrics": 0` ou aucune ligne `Metrics`, le filtre a tout jeté : vérifier que le nom de la jauge, le nom du service, la portée et la liste des six codes n'ont pas changé (une station ajoutée au parc doit être ajoutée au filtre, §13).
 
+### Le port 9095 est déjà occupé
+`docker compose ... up -d` échoue sur `velos-prometheus` avec « port is already allocated » : une autre copie du projet tourne encore, ou un autre outil a pris 9095.
+On a choisi 9095 et non 9090, le port habituel de Prometheus, parce qu'un autre Prometheus de la machine l'occupe souvent ; et on ne le publie que sur `127.0.0.1`.
+Sous macOS ou Linux, `lsof -nP -iTCP:9095 -sTCP:LISTEN` dit qui l'occupe ; sous Windows, `netstat -ano | findstr :9095`.
+Pour un autre port, changer la publication de `prometheus` dans `docker-compose.yml` et `URL_PROMETHEUS` dans `scripts/lib.mjs`.
+
+### `interroger-prometheus.mjs` rend 2
+Avec « le parc n'écoute pas », démarrer le parc avec `--agent`.
+Avec « la cible collector n'est pas up », Prometheus n'atteint pas `collector:8889` : le Collector est arrêté ou en train d'être recréé (`docker ps`), ou il a été lancé avec une configuration sans l'exportateur `prometheus`. Relancer `docker compose -f observabilite/docker-compose.yml up -d`, attendre 10 s, relancer le script.
+Après une modification de `otel-collector-config.yaml`, le Collector ne la relit pas de lui-même : `docker compose -f observabilite/docker-compose.yml up -d --force-recreate --no-deps collector`.
+Avec « aucune série parc_velos_disponibles », voir « La jauge n'apparaît pas » ci-dessus : ce qui n'atteint pas le Collector n'atteint pas Prometheus non plus.
+Avec « Prometheus ou le parc ne répond pas », le conteneur `velos-prometheus` est arrêté : `docker logs velos-prometheus`. S'il dit `permission denied` sur `/prometheus`, le `tmpfs` du compose a perdu ses options `uid=65534,gid=65534` : l'image tourne sous `nobody`, qui ne peut pas écrire dans un `tmpfs` laissé à `root`.
+
+### Prometheus montre encore les valeurs d'un parc arrêté
+C'est attendu, pendant une minute.
+Le Collector garde la dernière valeur de chaque série tant qu'elle n'a pas reçu de point depuis `metric_expiration` (1 min), et Prometheus continue de la lire.
+On l'a mesuré : le parc arrêté, `count(parc_velos_disponibles)` vaut encore 6 pendant 61 s, puis la requête ne rend plus rien (au relevé suivant, à 66 s), `target_info` aussi ; `up` reste à 1, puisque c'est le Collector que lit Prometheus, et il tourne.
+Une valeur de cette minute n'est donc pas une preuve que le parc tourne : `GET /stations` du parc, ou l'absence de nouveaux points, le dit.
+Le Collector arrêté, en revanche, se voit tout de suite : `up{job="collector"}` passe à 0 et la cible est `down` (« no such host » pour `collector`), et la jauge disparaît.
+
+### De nouvelles séries après un redémarrage du parc
+Chaque démarrage du parc tire un nouveau `service.instance.id`, qui devient l'étiquette `instance` : ce sont six nouvelles séries, pas les mêmes qui continuent.
+Pendant la minute où l'ancienne instance n'a pas encore expiré, `count by (instance) (parc_velos_disponibles)` rend deux instances de 6 séries chacune.
+`interroger-prometheus.mjs` attend alors jusqu'à 75 s que l'ancienne disparaisse (on l'a vu attendre 43 s), puis contrôle la seule instance restante.
+Le creux de `ST-MOSSON` n'est cherché que sur cette instance : après un redémarrage, il faut rejouer `observer-disponibilites.mjs`, sinon le script rend 1 (« aucun creux »).
+Recréer `velos-prometheus` (un `down`, par exemple) efface tout l'historique : son stockage est en mémoire, comme celui de Jaeger.
+
 ---
 
 ## 11. Arborescence
@@ -707,8 +738,9 @@ velos-tp3/
 |-- frontend/             interface web Angular (port 4200)
 |   `-- src/app/
 |-- observabilite/
-|   |-- docker-compose.yml          le Collector et Jaeger, images épinglées
-|   |-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger ; liste blanche des métriques (D3)
+|   |-- docker-compose.yml          le Collector, Jaeger et Prometheus (D4), images épinglées
+|   |-- otel-collector-config.yaml  réception OTLP (4317, 4318), masquage, lots, export vers Jaeger ; liste blanche des métriques (D3), page Prometheus sur 8889 (D4)
+|   |-- prometheus.yml              bonus D4 : une seule cible, collector:8889, toutes les 5 s
 |   |-- docker-compose.comparaison.yml  bonus D2 : surcharge du seul Collector, mode de comparaison
 |   `-- otel-collector-comparaison.yaml  bonus D2 : pipeline traces/avant, sans masquage, vers le port 4319
 |-- scripts/
@@ -723,6 +755,7 @@ velos-tp3/
 |   |-- diagnostiquer.mjs      le diagnostic de la lenteur et de l'échec (étape C2)
 |   |-- comparer-collector.mjs la même trace avant et après le Collector (bonus D2)
 |   |-- observer-disponibilites.mjs la jauge des vélos disponibles, lue dans le Collector (bonus D3)
+|   |-- interroger-prometheus.mjs   la même jauge, lue dans Prometheus, et ses étiquettes (bonus D4)
 |   |-- lib.mjs                fonctions communes, dont les options de l'agent
 |   `-- test/                  les tests des scripts (node --test)
 |-- journaux/             (produit, non versionné) parc.log et locations.log, en JSON
@@ -730,7 +763,7 @@ velos-tp3/
 |   |-- scenarios/  traces/  journaux/
 |   |-- diagnostics/      lenteur.txt, echec.txt, traces/<traceId>.json
 |   |-- collector/        comparaison.txt, <traceId>.avant.json, <traceId>.apres.json
-|   `-- metriques/        disponibilites.txt
+|   `-- metriques/        disponibilites.txt, prometheus.txt, prometheus-series.json
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
 |-- package.json          raccourcis : npm run parc, locations, frontend, environnement, test:scripts
@@ -896,7 +929,7 @@ Le `Meter` vient de `ConfigurationTelemetrie`, comme le traceur : sans agent, il
 - **ce qui part** : une somme non monotone, cumulative. Chaque export donne la valeur courante de chaque station.
 
 L'agent du parc exporte en OTLP toutes les 5 s (`INTERVALLE_METRIQUES_MS` dans `scripts/lib.mjs`). Le Collector a un second pipeline, `metrics` : `otlp`, puis `filter/metriques`, puis `batch`, puis `debug/metriques` (verbosity `detailed`), qui écrit chaque point dans `docker logs velos-collector`.
-Aucun stockage de métriques n'est ajouté à la chaîne : Jaeger ne garde que des traces.
+D3 n'ajoute aucun stockage de métriques à la chaîne : Jaeger ne garde que des traces. C'est le bonus D4 (§14) qui en ajoute un, Prometheus.
 
 ```
 filter/metriques:
@@ -1016,3 +1049,197 @@ Ses limites, constatées :
 - **le filtre borne les séries, pas l'authenticité** : sur cinq points forgés envoyés au port 4318, le Collector a jeté `ST-FAUSSE`, le point avec un attribut `abonne` en plus, celui de `service.name=locations` et celui d'une autre portée ; il a laissé passer le point témoin (`service.name=parc`, portée `hai913i.tp3.parc`, `ST-GARE`, valeur 41). Un émetteur qui imite exactement le parc peut donc fausser une valeur, sans pouvoir ajouter de série : le port 4318 n'a pas d'authentification, comme pour les traces.
 - **un retrait avant la publication de départ** : le port du parc s'ouvre un peu avant `ApplicationReadyEvent`. Un retrait dans cet intervalle serait compté deux fois (une fois dans la lecture en base, une fois en `-1`). On ne l'a pas observé : les scénarios commencent après le démarrage.
 - **la jauge repart de la base à chaque démarrage** : comme la base est en mémoire et recréée, elle repart du parc de départ, et les deux restent d'accord.
+
+---
+
+## 14. Bonus : D4, exposer les métriques à Prometheus
+
+### Ce qu'on a ajouté
+
+La jauge de D3 ne vivait que dans les journaux du Collector : chaque export y était écrit, puis rien ne le gardait.
+D4 la fait garder par un second backend, Prometheus, sans toucher au code des services ni à l'agent.
+Trois fichiers changent, tous dans `observabilite/` :
+
+- **`otel-collector-config.yaml`** : un exportateur `prometheus`, ajouté au seul pipeline `metrics`, après la liste blanche de D3 (`exporters: [prometheus, debug/metriques]`), et un processeur `transform/ressource_metriques`, placé entre la liste blanche et `batch` (`processors: [filter/metriques, transform/ressource_metriques, batch]`), qui ne garde dans la ressource que les clés que l'agent du parc émet (voir « Le contrôle des étiquettes »). Le pipeline `traces` ne change pas.
+
+  ```
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    metric_expiration: 1m
+  ```
+
+  Il ne pousse rien : il tient une page `/metrics`, au format texte de Prometheus, que Prometheus vient lire. `metric_expiration: 1m` retire une série qui n'a plus reçu de point depuis une minute (parc arrêté, ou redémarré sous une autre instance). On n'a pas mis `resource_to_telemetry_conversion` : les attributs de ressource ne sont pas recopiés sur chaque série, ils restent dans la seule série `target_info`.
+- **`docker-compose.yml`** : le Collector déclare `expose: ["8889"]`, sans le publier (ses ports publiés restent 4317 et 4318, et la surcharge du mode de comparaison de D2 ne change pas) ; un troisième service, `prometheus` :
+
+  ```
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: velos-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    tmpfs:
+      - /prometheus:uid=65534,gid=65534,mode=0700
+    ports:
+      - "127.0.0.1:9095:9090"
+    depends_on:
+      - collector
+  ```
+
+  L'image 3.5.0 est la version à support long de Prometheus 3 ; on l'a tirée et épinglée comme les deux autres. Le stockage est un `tmpfs`, en mémoire comme celui de Jaeger : rien n'est écrit sur le disque de l'hôte, et tout disparaît au `down`. L'image tourne sous `nobody` (65534) : avec un `tmpfs` laissé à `root`, Prometheus s'arrêtait au démarrage (`open /prometheus/queries.active: permission denied`) ; on lui donne donc le `tmpfs`. L'interface n'est publiée que sur `127.0.0.1`, et sur 9095 : un autre Prometheus de la machine peut occuper 9090.
+- **`prometheus.yml`**, nouveau : un seul job, `collector`, une seule cible, `collector:8889`, lue toutes les 5 s (le rythme de l'export du parc), avec `honor_labels: true`. Sans cette option, Prometheus remplacerait `job` et `instance` par ceux de la cible (`collector`, `collector:8889`), les mêmes pour tous les services ; avec elle, il garde ceux qu'écrit le Collector : `job="parc"` (le `service.name`) et `instance` (le `service.instance.id`). Le job `collector`, lui, reste celui de la série `up`.
+
+`otelcol-contrib validate` accepte la configuration, seule et avec le fragment de D2, et `promtool check config` accepte `prometheus.yml`.
+
+### Commandes
+
+Depuis la racine, avec la chaîne et les services du §6 :
+
+```
+docker compose -f observabilite/docker-compose.yml up -d
+# terminal 1
+node scripts/demarrer.mjs parc --agent
+# terminal 2
+node scripts/demarrer.mjs locations --agent
+# terminal 3 : vider ST-MOSSON puis la remplir (D3), puis lire Prometheus
+node scripts/observer-disponibilites.mjs
+node scripts/interroger-prometheus.mjs
+```
+
+Puis **http://127.0.0.1:9095**, onglet *Query*, avec par exemple `parc_velos_disponibles` ou `parc_velos_disponibles{parc_station="ST-MOSSON"}` en mode *Graph* ; *Status*, puis *Target health*, montre la cible `collector`.
+
+`interroger-prometheus.mjs` n'utilise que l'API de lecture de Prometheus :
+
+1. la cible : le job `collector` doit être `up` (`/api/v1/targets`) ;
+2. le nom de la métrique (`/api/v1/label/__name__/values`) : on a observé `parc_velos_disponibles`, les points du nom OpenTelemetry devenus des tirets bas, sans suffixe (l'unité `{velo}` est une annotation, que l'exportateur n'ajoute pas au nom, et une somme non monotone devient une `gauge`, sans `_total`) ;
+3. la valeur courante (`/api/v1/query`), une ligne par station, comparée à `GET /stations` du parc ; un mouvement met jusqu'à deux intervalles à arriver (l'export, puis la lecture), le script relit donc jusqu'à l'accord, pendant 20 s au plus ;
+4. la cardinalité, comptée par Prometheus : `count(parc_velos_disponibles)`, `count by (instance)`, et `count by (__name__) ({__name__=~".+"})` pour tout ce qu'il connaît ;
+5. la suite de `ST-MOSSON` sur les dix dernières minutes, au pas de 5 s (`/api/v1/query_range`), fenêtre calée sur l'horloge de Prometheus (`time()`), et le creux qu'y a laissé `observer-disponibilites.mjs` ;
+6. les étiquettes de toutes les séries `{job="parc"}` (`/api/v1/series`).
+
+Il rend 0 si tout est conforme ; 1 si une valeur diffère de l'API, si la cardinalité n'est pas 6 pour une seule instance, si le creux manque, si un nom ou une étiquette sort de la liste blanche, ou s'il y a une fuite ; 2 si le parc ou Prometheus ne répond pas, si la cible n'est pas `up`, ou si Prometheus n'a aucune série de la jauge (§10).
+En code 0 seulement, et après avoir vérifié qu'elles ne contiennent ni le mot de passe ni l'adresse, il écrit sa sortie dans `preuves/metriques/prometheus.txt` et les séries du parc dans `preuves/metriques/prometheus-series.json`.
+
+### La série obtenue
+
+La page que Prometheus lit sur `collector:8889` (on l'a lue depuis le conteneur, avec `wget`), juste après le démarrage du parc :
+
+```
+# HELP parc_velos_disponibles Vélos retirables à la station, à cet instant
+# TYPE parc_velos_disponibles gauge
+parc_velos_disponibles{instance="dc13d41c-f60e-47a8-af9d-f0c9226285c5",job="parc",otel_scope_name="hai913i.tp3.parc",otel_scope_schema_url="",otel_scope_version="1.0.0",parc_station="ST-ARCEAUX"} 4
+parc_velos_disponibles{instance="dc13d41c-f60e-47a8-af9d-f0c9226285c5",job="parc",otel_scope_name="hai913i.tp3.parc",otel_scope_schema_url="",otel_scope_version="1.0.0",parc_station="ST-COMEDIE"} 7
+...
+# HELP target_info Target metadata
+# TYPE target_info gauge
+target_info{host_arch="aarch64",instance="dc13d41c-f60e-47a8-af9d-f0c9226285c5",job="parc",os_description="Mac OS X 27.2",...,service_version="1.0.0",telemetry_sdk_version="1.66.0"} 1
+```
+
+Et l'extrait de `prometheus.txt`, sur une chaîne et des services frais, après les sept scénarios, `requetes-hostiles.mjs`, la comparaison de D2 puis `observer-disponibilites.mjs` :
+
+```
+--- parc_velos_disponibles, valeur courante, comparée à GET /stations ---
+  station      Prometheus   API   instance
+  ST-ARCEAUX            6     6   4aae214e-9f87-402f-9e4d-20b58867f271   OK
+  ST-COMEDIE            5     5   4aae214e-9f87-402f-9e4d-20b58867f271   OK
+  ST-GARE               0     0   4aae214e-9f87-402f-9e4d-20b58867f271   OK
+  ST-MOSSON             3     3   4aae214e-9f87-402f-9e4d-20b58867f271   OK
+  ST-PEYROU             5     5   4aae214e-9f87-402f-9e4d-20b58867f271   OK   (hors service)
+  ST-TRIOLET            2     2   4aae214e-9f87-402f-9e4d-20b58867f271   OK
+
+--- ST-MOSSON sur 10 min, au pas de 5 s (query_range, de 21:33:47 à 21:43:47 UTC) ---
+    3   de 21:41:47 à 21:43:27 UTC   (20 point(s))
+    0   de 21:43:32 à 21:43:37 UTC   (2 point(s))
+    3   de 21:43:42 à 21:43:47 UTC   (2 point(s))
+  OK    creux : 3 -> 0 -> 3, à 0 de 21:43:32 à 21:43:37 UTC (2 point(s))
+```
+
+La répartition n'est pas celle du §13 (6 à `ST-ARCEAUX`, 5 à `ST-COMEDIE`) : `verifier-fonctionnel.mjs` et `requetes-hostiles.mjs`, joués avant les scénarios, déplacent eux aussi des vélos ; l'API donne les mêmes valeurs.
+Ce que les journaux du Collector ne gardaient pas, la suite le garde : le creux de `ST-MOSSON`, et depuis quand elle est à 0. La suite commence à 21:41:47 et non au démarrage du parc : le Collector venait d'être recréé deux fois (mode de comparaison de D2, puis retour), et sa page était vide le temps du premier export ; Prometheus n'a rien lu pendant ces quelques secondes.
+Sur une précédente exécution, le creux a duré trois points (de 21:38:23 à 21:38:33) ; il dépend de l'instant où tombent l'export et la lecture, à 5 s près.
+
+### Cardinalité, mesurée
+
+```
+count(parc_velos_disponibles) = 6
+count by (instance) (parc_velos_disponibles) :
+  4aae214e-9f87-402f-9e4d-20b58867f271  6
+count by (__name__) ({__name__=~".+"}) :
+  parc_velos_disponibles                 6
+  scrape_duration_seconds                1
+  scrape_samples_post_metric_relabeling  1
+  scrape_samples_scraped                 1
+  scrape_series_added                    1
+  target_info                            1
+  up                                     1
+```
+
+Prometheus connaît 12 séries en tout : les 6 de la jauge, une `target_info`, et les 5 qu'il écrit lui-même sur sa cible.
+C'est le compte du §13, mesuré cette fois par le backend : 6 séries par instance du parc, et aucune métrique de l'agent, puisque Prometheus ne reçoit que ce qui a passé la liste blanche.
+Chaque redémarrage du parc ajoute six séries (une nouvelle `instance`) ; la minute d'expiration passée, les six anciennes ne sont plus lues, mais elles restent dans l'historique de Prometheus jusqu'à ce qu'on le recrée (§10).
+
+### Le contrôle des étiquettes
+
+Les étiquettes permises sont celles qu'on a observées dans `/api/v1/series`, et chacune a sa raison :
+
+| Série | Étiquettes | D'où elles viennent |
+| ----- | ---------- | ------------------- |
+| `parc_velos_disponibles` | `__name__`, `job`, `instance`, `otel_scope_name`, `otel_scope_version`, `parc_station` | `job` et `instance` : `service.name` et `service.instance.id` ; la portée `hai913i.tp3.parc` 1.0.0 ; `parc_station`, le seul attribut du point. Le Collector écrit aussi `otel_scope_schema_url=""`, et Prometheus ne garde pas une étiquette vide |
+| `target_info` | `__name__`, `job`, `instance`, `host_arch`, `os_description`, `os_type`, `os_version`, `process_pid`, `process_runtime_description`, `process_runtime_name`, `process_runtime_version`, `service_version`, `telemetry_distro_name`, `telemetry_distro_version`, `telemetry_sdk_language`, `telemetry_sdk_name`, `telemetry_sdk_version` | la ressource du parc, celle de ses traces (§3, « Ce qui reste collecté ») |
+
+`interroger-prometheus.mjs` vérifie que chaque série `{job="parc"}` est l'une des deux, que chacune de ses étiquettes est dans la liste de sa série, que `parc_station` est l'un des six codes, que `target_info` ne porte ni `process_command_line`, ni `process_command_args`, ni `process_executable_path`, ni `host_name` (que `otel.resource.disabled.keys` retire, §3), et que nulle part, dans les 1780 caractères des séries, n'apparaît le mot de passe, un de ses fragments, `motDePasse` ou l'adresse.
+Il vérifie aussi qu'aucune autre métrique n'existe que la jauge, `target_info` et celles de Prometheus sur sa cible.
+Une étiquette nouvelle (un attribut ajouté au point, ou `resource_to_telemetry_conversion` activé, qui recopierait la ressource sur chaque série) le fait rendre 1 : la liste blanche est à revoir avant de l'accepter.
+
+Le port 4318 n'est pas authentifié : un émetteur qui imite exactement le parc (`service.name=parc`, portée `hai913i.tp3.parc`, nom de la jauge, station valide) passe `filter/metriques`.
+Sans autre règle, tout ce qu'il mettait dans sa ressource devenait une étiquette de `target_info` dans Prometheus.
+Le processeur `transform/ressource_metriques` ferme ce chemin : en contexte `resource`, `keep_keys(resource.attributes, [...])` ne garde que les seize clés relevées dans `target_info` (`service.name`, `service.instance.id`, `service.version`, `host.arch`, les trois `os.*`, `process.pid`, les trois `process.runtime.*` et les cinq `telemetry.*`), et retire tout le reste avant l'export, vers Prometheus comme vers `debug/metriques`.
+On l'a rejoué sur une chaîne recréée : un point forgé envoyé au port 4318, avec `host.name`, `user_password` et un autre `service.instance.id`, a donné une `target_info` sans aucune étiquette en plus de `job` et `instance`, et ni `host.name` ni `user_password` n'apparaissaient dans les journaux du Collector ; `interroger-prometheus.mjs` a ensuite rendu 0.
+Un tel émetteur peut donc fausser une valeur (le point forgé valait 41 à `ST-GARE`), mais il ne peut ajouter ni étiquette, ni station hors des six codes. Il peut en revanche ouvrir une `instance` de plus, en inventant un `service.instance.id` : on l'a vu, une série de plus sous `instance="forge-0000-0000"`, au plus six par instance inventée, qui disparaissent une minute après son dernier point (`metric_expiration`). C'est ce que `interroger-prometheus.mjs` signale en comptant les instances.
+
+### Pourquoi un second backend, à côté de Jaeger
+
+- **Deux modèles de données.** Jaeger range des événements : un span par opération, avec ses attributs, regroupés en traces ; il répond à « que s'est-il passé pendant cette requête ? ». Prometheus range des séries temporelles : une valeur par série et par instant, sans requête derrière ; il répond à « combien, en ce moment, et comment cela a évolué ? ». La jauge n'a pas sa place dans Jaeger, qui ne reçoit d'ailleurs aucune métrique ; dans les journaux du Collector, elle n'était qu'un défilement sans historique ni requête possible.
+- **Un langage de requête fait pour les séries.** PromQL calcule sur la durée : `min_over_time(parc_velos_disponibles[10m])` dit si une station a été vide dans les dix dernières minutes, `sum(parc_velos_disponibles)` donne le parc entier, `deriv` ou `delta` le sens dans lequel une station se vide. Pour une métrique cumulative, comme les durées HTTP qu'on jette aujourd'hui, `rate` et `histogram_quantile` donneraient un débit et des quantiles. Rien de cela n'existe dans Jaeger.
+- **Des alertes.** Une règle `parc_velos_disponibles == 0` tenue `for: 10m` préviendrait celui qui rééquilibre, ce qui était la question du §13. On n'en a pas écrit (ni Alertmanager, ni règle) : c'est le pas suivant, pas l'objet de D4.
+- **Le Collector répartit vers des backends spécialisés.** Les services n'ont pas changé : le parc exporte toujours en OTLP sur 4317, et ne sait pas que Prometheus existe. Seul le Collector a reçu un exportateur de plus, dans le seul pipeline `metrics`. Changer demain de backend de métriques ne toucherait que `observabilite/`, comme le dit l'en-tête de `otel-collector-config.yaml`. Et la liste blanche, placée avant l'exportateur, vaut pour tous les backends : Prometheus ne peut pas recevoir une série que les journaux du Collector n'auraient pas montrée.
+
+### La topologie montée en B1, avant et après
+
+Avant (B1 à D3), tout est poussé (*push*) vers le Collector, qui pousse vers Jaeger :
+
+```
+parc (agent)       --OTLP/gRPC :4317--\
+locations (agent)  --OTLP/gRPC :4317---+--> Collector --OTLP jaeger:4317--> Jaeger    (hôte :16686)
+navigateur         --OTLP/HTTP :4318--/        |
+                                               `--> debug/metriques (docker logs velos-collector)
+```
+
+Après (D4), un troisième conteneur lit (*pull*) le Collector :
+
+```
+parc (agent)       --OTLP/gRPC :4317--\
+locations (agent)  --OTLP/gRPC :4317---+--> Collector --OTLP jaeger:4317--> Jaeger      (hôte :16686)
+navigateur         --OTLP/HTTP :4318--/      |   |
+                                             |   `--> debug/metriques (docker logs velos-collector)
+                                             |
+                                             +-- page /metrics, collector:8889 (réseau interne)
+                                                   ^
+                                                   |  lue toutes les 5 s (pull)
+                                                 Prometheus                 (hôte 127.0.0.1:9095)
+```
+
+### Ce que cela change
+
+- **Le Collector est aussi lu, et plus seulement écrit.** Jusqu'ici, il recevait et poussait ; il sert maintenant une page que Prometheus vient chercher. Le sens du flux s'inverse sur ce seul lien : c'est Prometheus qui décide du rythme (5 s), et une valeur lue peut avoir jusqu'à deux intervalles de retard sur le parc (l'export, puis la lecture).
+- **Un conteneur et un port de plus.** `velos-prometheus` (l'image pèse 423 Mo sur ce poste, `docker image ls`), et le port 9095 de l'hôte, sur la boucle locale seulement. Le port 8889 n'est pas publié : seul Prometheus l'atteint, par le nom `collector` du réseau du projet. Il faut maintenant libérer 9095 en plus (§8) ; 9090 n'est jamais pris.
+- **Une panne du Collector devient visible.** Jusqu'ici, un Collector arrêté ne se voyait que par l'absence de traces. Prometheus écrit à chaque lecture une série `up` : on a arrêté `velos-collector` (`docker stop`), et en 12 s `up{job="collector"}` valait 0, la cible était `down` (« no such host »), et la jauge n'avait plus de série ; relancé, `up` est revenu à 1 et `count` à 6 en 15 s. Une panne du parc, elle, ne se voit qu'après la minute d'expiration (§10), puisque `up` mesure le Collector.
+- **Un historique, mais en mémoire.** Prometheus garde les séries tant que son conteneur vit ; un `down` les efface, comme les traces de Jaeger. Pour un historique durable, il faudrait un volume, ce qu'on n'a pas voulu ici.
+- **Les autres modes ne bougent pas.** Le mode de comparaison de D2 ne recrée que le Collector, avec les mêmes nom et ports : `comparer-collector.mjs` a rendu 0, et Prometheus a continué de lire la cible (`up` à 1) pendant la comparaison comme après le retour au mode normal.
+
+### Ce qu'on a vérifié
+
+Sur une chaîne recréée et des services frais, dans cet ordre : `verifier-fonctionnel.mjs` (21 contrôles), `requetes-hostiles.mjs` (22 requêtes), la sentinelle sur `journaux` et Jaeger (4 sources, à 0), puis les sept scénarios, les contrôles B1 et B2 de `controler-traces.mjs` (le B3 demande un geste du navigateur), la comparaison de D2 (code 0, puis retour au mode normal), `observer-disponibilites.mjs` (code 0), `interroger-prometheus.mjs` (code 0) et la sentinelle sur `preuves` (`OK : 29 source(s) inspectée(s).`).
+`interroger-prometheus.mjs` a aussi rendu 0 deux fois de suite sur une exécution précédente.
