@@ -1,6 +1,7 @@
 package hai913i.tp3.parc.service;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -13,6 +14,8 @@ import hai913i.tp3.parc.domaine.Station;
 import hai913i.tp3.parc.domaine.Velo;
 import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
+import io.opentelemetry.api.metrics.LongUpDownCounter;
+import io.opentelemetry.api.metrics.Meter;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import io.opentelemetry.api.trace.Tracer;
@@ -36,6 +39,16 @@ import io.opentelemetry.context.Scope;
  * trouve lente. Un refus de mouvement n'ouvre pas de span : le span SERVER de l'agent
  * est déjà exactement cette opération, on lui ajoute seulement l'événement
  * {@code parc.mouvement_refuse}.</p>
+ *
+ * <p>Métrique (bonus D3) : la jauge {@code parc.velos.disponibles} donne, station par
+ * station, le nombre de vélos retirables. Elle part de ce que contient la base au
+ * démarrage ({@link #publierDisponibilitesInitiales()}), puis chaque retrait réussi lui
+ * retire un vélo et chaque dépôt réussi lui en rend un. Un refus ne la touche pas.
+ * Sa seule dimension, {@code parc.station}, est un code lu en base : six valeurs.
+ * Elle suit la base tant que les mouvements se suivent : deux retraits simultanés à la
+ * même station peuvent obtenir le même vélo (lecture puis écriture, sans verrou, dans le
+ * code fourni), et chacun compte alors -1. L'écart entre la jauge et la base révèle
+ * justement ce défaut de concurrence, qu'on n'a pas corrigé ici.</p>
  */
 @Service
 public class ServiceParc {
@@ -47,6 +60,10 @@ public class ServiceParc {
     private static final AttributeKey<String> MOTIF = AttributeKey.stringKey("parc.motif");
     private static final AttributeKey<Long> VELOS_CONSOLIDES =
             AttributeKey.longKey("parc.velos_consolides");
+    private static final AttributeKey<Long> STATIONS_LUES = AttributeKey.longKey("parc.stations_lues");
+
+    /** Le nom de la jauge (bonus D3), celui que filtre le Collector. */
+    static final String JAUGE = "parc.velos.disponibles";
 
     /**
      * Ce qu'on journalise à la place d'un code qu'aucune station ne porte.
@@ -60,12 +77,48 @@ public class ServiceParc {
     private final ParcDepot depot;
     private final int consolidationMs;
     private final Tracer tracer;
+    private final LongUpDownCounter disponibles;
+    private final AtomicBoolean disponibilitesPubliees = new AtomicBoolean(false);
 
     ServiceParc(ParcDepot depot, @Value("${parc.consolidation-ms:500}") int consolidationMs,
-                Tracer tracer) {
+                Tracer tracer, Meter meter) {
         this.depot = depot;
         this.consolidationMs = consolidationMs;
         this.tracer = tracer;
+        //  Un UpDownCounter et non une jauge observée : une jauge observée relirait la
+        //  base à chaque export (six requêtes SQL toutes les 5 s, chacune avec son span).
+        //  Ici, la base n'est lue qu'une fois, au démarrage.
+        this.disponibles = meter.upDownCounterBuilder(JAUGE)
+                .setUnit("{velo}")
+                .setDescription("Vélos retirables à la station, à cet instant")
+                .build();
+    }
+
+    /**
+     * Donne à la jauge sa valeur de départ : les vélos retirables de chaque station,
+     * lus en base.
+     *
+     * <p>Appelée une fois l'application prête (ConfigurationTelemetrie). Un second appel
+     * ne fait rien : sinon la jauge compterait deux fois le parc de départ.</p>
+     *
+     * <p>La lecture se fait sous un seul span, {@code parc.disponibilites_initiales} :
+     * les sept requêtes SQL qu'elle fait au démarrage forment une trace, et non sept.</p>
+     */
+    public void publierDisponibilitesInitiales() {
+        if (!disponibilitesPubliees.compareAndSet(false, true)) {
+            return;
+        }
+        Span span = tracer.spanBuilder("parc.disponibilites_initiales").startSpan();
+        try (Scope portee = span.makeCurrent()) {
+            List<Station> stations = depot.stations();
+            for (Station station : stations) {
+                disponibles.add(depot.disponibles(station.code()),
+                                Attributes.of(STATION, station.code()));
+            }
+            span.setAttribute(STATIONS_LUES, (long) stations.size());
+        } finally {
+            span.end();
+        }
     }
 
     public List<Station> stations() {
@@ -99,6 +152,7 @@ public class ServiceParc {
                 .orElseThrow(() -> refus(station.code(), "retrait", "aucun_velo", new MouvementImpossible(
                         "aucun vélo disponible à la station " + code)));
         depot.retirer(velo.identifiant());
+        disponibles.add(-1, Attributes.of(STATION, station.code()));
         return new Velo(velo.identifiant(), null, EtatVelo.EN_COURSE);
     }
 
@@ -130,6 +184,7 @@ public class ServiceParc {
                     "toutes les bornes de " + code + " sont occupées"));
         }
         depot.deposer(identifiant, code);
+        disponibles.add(1, Attributes.of(STATION, station.code()));
         return new Velo(identifiant, code, EtatVelo.DISPONIBLE);
     }
 
