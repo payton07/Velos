@@ -303,3 +303,179 @@ export function codeDeSortie(traces, fuite = false) {
 
 /** On ne conserve des preuves que d'une comparaison réussie : en code 1 ou 2, on garde les précédentes. */
 export const conserverPreuves = (code) => code === 0;
+
+/** Envoie une requête brute au service des locations : node:http ne normalise ni le chemin ni la méthode. */
+function envoyer(r, traceparent) {
+  return new Promise((resolve) => {
+    const req = http.request({
+      host: '127.0.0.1', port: SERVICES.locations.port, method: r.methode, path: r.chemin,
+      headers: { traceparent, ...r.entetes },
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve(res.statusCode));
+    });
+    req.on('error', () => resolve(0));
+    req.setTimeout(20000, () => req.destroy(new Error('délai dépassé')));
+    req.end();
+  });
+}
+
+/** Ouvre le récepteur OTLP/HTTP JSON : il garde chaque corps reçu sur /v1/traces. */
+function ouvrirRecepteur(hote, recus) {
+  const serveur = http.createServer((req, res) => {
+    let corps = '';
+    req.setEncoding('utf8');
+    req.on('data', (morceau) => { corps += morceau; });
+    req.on('end', () => {
+      if (req.method === 'POST' && req.url === '/v1/traces') {
+        try {
+          recus.push(JSON.parse(corps));
+        } catch {
+          //  Un corps qui n'est pas du JSON : l'exportateur n'est pas configuré en JSON.
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{}');
+    });
+  });
+  return new Promise((resolve, reject) => {
+    serveur.once('error', reject);
+    serveur.listen(PORT_ECOUTE, hote, () => resolve(serveur));
+  });
+}
+
+async function lireJaeger(jaeger, traceId) {
+  const r = await fetch(`${jaeger}/api/v3/traces/${traceId}`, { signal: AbortSignal.timeout(10000) });
+  if (r.status === 404) return null;
+  if (!r.ok) throw new Error(`Jaeger a répondu ${r.status}`);
+  return r.json();
+}
+
+async function principal() {
+  const args = process.argv.slice(2);
+  const option = (nom) => {
+    const i = args.indexOf(nom);
+    return i !== -1 && args[i + 1] ? args[i + 1] : null;
+  };
+  const jaeger = option('--jaeger') ?? 'http://localhost:16686';
+  const ecoute = option('--ecoute') ?? '127.0.0.1';
+
+  const etat = etatRequis('normal', {
+    parc: await portOccupe(SERVICES.parc.port),
+    locations: await portOccupe(SERVICES.locations.port),
+  });
+  if (etat) {
+    console.error(etat);
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    const r = await fetch(`${jaeger}/api/v3/services`, { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) throw new Error(`statut ${r.status}`);
+  } catch (e) {
+    console.error(`Jaeger injoignable sur ${jaeger} (${e.message}) : docker compose -f observabilite/docker-compose.yml up -d`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const recus = [];
+  let serveur;
+  try {
+    serveur = await ouvrirRecepteur(ecoute, recus);
+  } catch (e) {
+    console.error(`impossible d'écouter sur ${ecoute}:${PORT_ECOUTE} (${e.message}) : une autre comparaison tourne-t-elle ?`);
+    process.exitCode = 2;
+    return;
+  }
+
+  const jouees = [];
+  for (const requete of REQUETES_COMPARAISON) {
+    const { traceId, traceparent } = nouveauTraceparent();
+    jouees.push({ requete, traceId, statut: await envoyer(requete, traceparent) });
+  }
+
+  //  L'avant arrive sans attendre (pas de batch dans traces/avant), l'après au plus une
+  //  seconde plus tard (batch), puis le temps que Jaeger le range : on relit toutes les
+  //  500 ms, au plus 10 s, jusqu'à avoir le même nombre de spans des deux côtés.
+  const reponses = new Map();
+  try {
+    await attendreStabilite(async () => {
+      const tout = [];
+      for (const j of jouees) {
+        const reponse = await lireJaeger(jaeger, j.traceId);
+        reponses.set(j.traceId, reponse);
+        j.avant = spansMarques(recus, j.traceId);
+        j.apres = reponse ? spansMarques(reponse, j.traceId) : [];
+        tout.push(...j.avant, ...j.apres);
+      }
+      return tout;
+    }, { pret: () => jouees.every((j) => j.avant.length > 0 && j.avant.length === j.apres.length) });
+  } catch (e) {
+    serveur.close();
+    console.error(`Jaeger injoignable sur ${jaeger} (${e.message})`);
+    process.exitCode = 2;
+    return;
+  }
+  serveur.close();
+
+  const traces = jouees.map((j) => {
+    const comparaison = comparerSpans(j.avant, j.apres);
+    const documents = { avant: restreindre(recus, j.traceId), apres: restreindre(reponses.get(j.traceId) ?? {}, j.traceId) };
+    return { ...j, comparaison, documents, verification: verifierAttendus(comparaison, j.requete.attendus),
+      tailles: { avant: taille(documents.avant), apres: taille(documents.apres) } };
+  });
+
+  const sortie = ['Comparaison avant / après le Collector (bonus D2) : transform/confidentialite',
+    `exécution du ${new Date().toISOString()}`,
+    'avant : reçu directement du pipeline traces/avant ; après : lu dans Jaeger ; tailles : JSON compact de la seule trace.', ''];
+  for (const t of traces) sortie.push(...formaterComparaison(t), '');
+  const totalAvant = traces.reduce((n, t) => n + t.tailles.avant, 0);
+  const totalApres = traces.reduce((n, t) => n + t.tailles.apres, 0);
+  sortie.push(`Total : ${traces.reduce((n, t) => n + t.comparaison.spansAvant, 0)} spans avant, `
+    + `${traces.reduce((n, t) => n + t.comparaison.spansApres, 0)} après ; ${totalAvant} octets avant, ${totalApres} après.`);
+
+  const absentes = traces.filter((t) => t.comparaison.spansAvant === 0 || t.comparaison.spansApres === 0);
+  if (absentes.length > 0) {
+    //  On n'écrase pas une comparaison conservée par une exécution sans traces, et l'on
+    //  n'imprime pas un tableau qui ne compare rien : une ligne par requête suffit.
+    for (const t of traces) {
+      console.log(`  ${t.requete.cas.padEnd(40)} ${String(t.statut).padEnd(4)} ${t.traceId}  `
+        + `${t.comparaison.spansAvant} span(s) avant, ${t.comparaison.spansApres} après`);
+    }
+    if (traces.every((t) => t.comparaison.spansAvant === 0)) {
+      console.error(`\nRien reçu sur ${ecoute}:${PORT_ECOUTE} : le Collector n'est pas en mode comparaison. L'activer :\n  ${ACTIVER}`);
+    } else {
+      console.error(`\n${absentes.length} trace(s) absente(s) d'un côté au bout de 10 s : relancer la comparaison.`);
+    }
+    process.exitCode = 2;
+    return;
+  }
+
+  const fichiers = new Map([[path.join(DOSSIER_COLLECTOR, 'comparaison.txt'), `${sortie.join('\n')}\n`]]);
+  for (const t of traces) {
+    fichiers.set(path.join(DOSSIER_COLLECTOR, `${t.traceId}.avant.json`), `${JSON.stringify(t.documents.avant, null, 2)}\n`);
+    fichiers.set(path.join(DOSSIER_COLLECTOR, `${t.traceId}.apres.json`), `${JSON.stringify(t.documents.apres, null, 2)}\n`);
+  }
+  //  Dernier garde-fou : rien de ce qu'on écrit ne doit contenir le mot de passe ou l'adresse.
+  const sorties = [...fichiers.values()].flatMap((x) => fuites(x));
+  const code = codeDeSortie(traces, sorties.length > 0);
+  console.log(sortie.join('\n'));
+  if (sorties.length > 0) {
+    console.error(`ECHEC : la sortie contiendrait une donnée saisie (${[...new Set(sorties)].length} motif(s)) ; rien n'est écrit.`);
+  } else if (!conserverPreuves(code)) {
+    console.log('\nECHEC : voir les lignes ECHEC ci-dessus. Rien n\'est écrit : les preuves précédentes sont gardées.');
+  } else {
+    fs.rmSync(DOSSIER_COLLECTOR, { recursive: true, force: true });
+    fs.mkdirSync(DOSSIER_COLLECTOR, { recursive: true });
+    for (const [chemin, x] of fichiers) fs.writeFileSync(chemin, x, 'utf8');
+    const relatif = path.relative(RACINE, DOSSIER_COLLECTOR).split(path.sep).join('/');
+    console.log('\nOK : chaque effet attendu est observé, le reste est identique.');
+    console.log(`Sorties conservées dans ${relatif}/ : comparaison.txt et ${traces.length * 2} fichiers JSON.`);
+  }
+  console.log(`\nRevenir au mode normal du Collector :\n  ${REVENIR}`);
+  process.exitCode = code;
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  await principal();
+}
