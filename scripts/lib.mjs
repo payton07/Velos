@@ -50,21 +50,28 @@ export const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
  * Relit une source jusqu'à ce que son résultat soit stable : utile pour Jaeger, qui
  * reçoit les spans par lots (l'agent exporte toutes les 200 ms, le Collector toutes les
  * secondes). On attend `pas` ms avant chaque lecture, au plus `essais` fois, et on
- * s'arrête dès que `pret` accepte le résultat et que deux lectures de suite ont la même
- * taille. Une erreur de `lire` remonte à l'appelant.
+ * s'arrête dès que `pret` accepte le résultat et que les `stables` dernières lectures
+ * ont la même taille. Par défaut, trois lectures égales de suite, soit une seconde sans
+ * changement : avec deux, un service dont les spans arrivent dans un lot plus tardif
+ * (le parc, juste après son démarrage) pouvait être lu avant d'être complet. Une erreur
+ * de `lire` remonte à l'appelant.
  *
  * @param lire fonction asynchrone qui rend une liste (les spans lus)
  * @param attendre la fonction d'attente, remplaçable dans un test
  * @return le dernier résultat lu, stable ou non
  */
-export async function attendreStabilite(lire, { pas = 500, essais = 20, pret = () => true, attendre = dormir } = {}) {
+export async function attendreStabilite(lire, {
+  pas = 500, essais = 20, stables = 3, pret = () => true, attendre = dormir,
+} = {}) {
   let resultat = [];
   let precedent = -1;
+  let egales = 0;
   for (let essai = 0; essai < essais; essai += 1) {
     await attendre(pas);
     resultat = await lire();
-    if (pret(resultat) && resultat.length === precedent) break;
+    egales = resultat.length === precedent ? egales + 1 : 1;
     precedent = resultat.length;
+    if (pret(resultat) && egales >= stables) break;
   }
   return resultat;
 }
