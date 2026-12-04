@@ -1,16 +1,18 @@
-# Chaîne d'observabilité du projet (étapes B1 et B3) : un Collector et un Jaeger.
+# Chaîne d'observabilité du projet (étapes B1 et B3) : un Collector et un Jaeger,
+# et un Prometheus depuis le bonus D4.
 #
 #     docker compose -f observabilite/docker-compose.yml up -d
 #     docker compose -f observabilite/docker-compose.yml down
 #
-# Seuls le Collector et Jaeger sont conteneurisés. Les deux services Java se
+# Seuls le Collector, Jaeger et Prometheus sont conteneurisés. Les deux services Java se
 # lancent localement avec scripts/demarrer.mjs --agent : on garde ainsi la
 # main sur la JVM à laquelle l'agent s'attache, et on peut relancer un service
 # sans toucher à l'infrastructure.
 #
 # Topologie : JVM (agent) -> Collector:4317 -> Jaeger, et navigateur ->
 # Collector:4318 -> Jaeger. Rien ne parle directement à Jaeger : ses ports OTLP
-# ne sont pas publiés sur l'hôte.
+# ne sont pas publiés sur l'hôte. Bonus D4 : Prometheus lit (pull) la jauge que
+# le Collector expose sur collector:8889, à l'intérieur du réseau du projet.
 #
 # Versions épinglées : un « latest » rendrait l'essai irreproductible d'une
 # année sur l'autre.
@@ -34,6 +36,10 @@ services:
       # OTLP/HTTP : c'est là que le navigateur exporte les siens (B3), avec un
       # CORS limité à l'origine du frontal (otel-collector-config.yaml).
       - "4318:4318"
+    # Bonus D4 : la page de métriques que lit Prometheus. Elle n'est pas publiée
+    # sur l'hôte : seul le conteneur prometheus l'atteint, sous le nom collector.
+    expose:
+      - "8889"
     depends_on:
       - jaeger
 
@@ -48,3 +54,27 @@ services:
     # mémoire : les traces disparaissent quand on recrée le conteneur.
     expose:
       - "4317"
+
+  # Bonus D4 : un second backend, pour les métriques seulement. Il lit la jauge
+  # sur collector:8889 toutes les 5 s (prometheus.yml).
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    container_name: velos-prometheus
+    # La commande remplace celle de l'image : on redonne le chemin du stockage.
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # Le stockage est en mémoire, comme celui de Jaeger : les séries disparaissent
+    # quand on recrée le conteneur, et rien n'est écrit sur le disque de l'hôte.
+    # L'image tourne sous nobody (65534) : un tmpfs laissé à root la ferait
+    # s'arrêter au démarrage (permission refusée sur /prometheus), on le lui donne.
+    tmpfs:
+      - /prometheus:uid=65534,gid=65534,mode=0700
+    ports:
+      # L'interface et l'API de lecture, sur la seule boucle locale, et sur 9095
+      # plutôt que 9090 : un autre Prometheus de la machine peut déjà occuper 9090.
+      - "127.0.0.1:9095:9090"
+    depends_on:
+      - collector

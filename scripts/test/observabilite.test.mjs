@@ -1,6 +1,7 @@
 /**
  * Tests de la chaîne d'observabilité (étapes B1 et B3) : observabilite/docker-compose.yml
- * et observabilite/otel-collector-config.yaml.
+ * et observabilite/otel-collector-config.yaml ; observabilite/prometheus.yml depuis le
+ * bonus D4.
  *
  * <p>On lit les deux fichiers comme du texte, sans bibliothèque YAML : les
  * commentaires sont retirés, puis on descend dans les clés par l'indentation.
@@ -69,25 +70,61 @@ function sousCles(blocCle) {
 
 const COMPOSE = await lignesUtiles('docker-compose.yml');
 const COLLECTOR = await lignesUtiles('otel-collector-config.yaml');
+const PROMETHEUS = await lignesUtiles('prometheus.yml');
+const sansGuillemets = (x) => x.replace(/^["']|["']$/g, '');
 
-test('compose : deux services, le Collector et Jaeger', () => {
-  assert.deepEqual(sousCles(bloc(COMPOSE, 'services')).sort(), ['collector', 'jaeger']);
+test('compose : trois services, le Collector, Jaeger et Prometheus (D4)', () => {
+  assert.deepEqual(sousCles(bloc(COMPOSE, 'services')).sort(), ['collector', 'jaeger', 'prometheus']);
 });
 
 test('compose : images épinglées aux versions du sujet, jamais latest', () => {
   const images = COMPOSE.filter((l) => /^\s*image:/.test(l)).map((l) => l.trim().slice('image:'.length).trim());
-  assert.equal(images.length, 2);
+  assert.equal(images.length, 3);
   for (const image of images) {
-    assert.match(image, /:\d+\.\d+\.\d+$/, `${image} doit porter une version x.y.z`);
+    //  Prometheus écrit ses versions avec un v devant (v3.5.0).
+    assert.match(image, /:v?\d+\.\d+\.\d+$/, `${image} doit porter une version x.y.z`);
     assert.ok(!/latest/.test(image));
   }
   assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'collector', 'image')), 'otel/opentelemetry-collector-contrib:0.162.0');
   assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'jaeger', 'image')), 'jaegertracing/jaeger:2.22.0');
+  assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', 'prometheus', 'image')), 'prom/prometheus:v3.5.0');
+});
+
+test('compose : chaque conteneur porte le préfixe velos- (D4)', () => {
+  for (const service of sousCles(bloc(COMPOSE, 'services'))) {
+    assert.equal(valeurEnLigne(bloc(COMPOSE, 'services', service, 'container_name')), `velos-${service}`);
+  }
 });
 
 test('compose : le Collector publie 4317 (JVM) et 4318 (navigateur), Jaeger seulement 16686', () => {
   assert.deepEqual(liste(bloc(COMPOSE, 'services', 'collector', 'ports')), ['4317:4317', '4318:4318']);
   assert.deepEqual(liste(bloc(COMPOSE, 'services', 'jaeger', 'ports')), ['16686:16686']);
+});
+
+test('compose : le Collector expose 8889 au réseau du projet, sans le publier sur l\'hôte (D4)', () => {
+  assert.deepEqual(liste(bloc(COMPOSE, 'services', 'collector', 'expose')).map(sansGuillemets), ['8889']);
+  const publies = liste(bloc(COMPOSE, 'services', 'collector', 'ports')).join(' ');
+  assert.ok(!publies.includes('8889'));
+});
+
+test('compose : Prometheus ne publie que 127.0.0.1:9095, et aucun service ne prend 9090 sur l\'hôte (D4)', () => {
+  assert.deepEqual(liste(bloc(COMPOSE, 'services', 'prometheus', 'ports')).map(sansGuillemets), ['127.0.0.1:9095:9090']);
+  for (const service of sousCles(bloc(COMPOSE, 'services'))) {
+    for (const port of liste(bloc(COMPOSE, 'services', service, 'ports')).map(sansGuillemets)) {
+      //  Le port de l'hôte est l'avant-dernier champ : 9090 peut être pris par un autre Prometheus.
+      assert.notEqual(port.split(':').at(-2), '9090', `${service} publie ${port}`);
+    }
+  }
+});
+
+test('compose : Prometheus lit prometheus.yml en lecture seule, stocke en mémoire, et démarre après le Collector (D4)', () => {
+  const prometheus = bloc(COMPOSE, 'services', 'prometheus');
+  assert.deepEqual(liste(bloc(prometheus, 'command')).map(sansGuillemets),
+    ['--config.file=/etc/prometheus/prometheus.yml', '--storage.tsdb.path=/prometheus']);
+  assert.deepEqual(liste(bloc(prometheus, 'volumes')), ['./prometheus.yml:/etc/prometheus/prometheus.yml:ro']);
+  //  Un tmpfs que l'utilisateur nobody (65534) de l'image peut écrire ; aucun volume sur l'hôte.
+  assert.deepEqual(liste(bloc(prometheus, 'tmpfs')), ['/prometheus:uid=65534,gid=65534,mode=0700']);
+  assert.deepEqual(liste(bloc(prometheus, 'depends_on')), ['collector']);
 });
 
 test("compose : aucun port OTLP de Jaeger n'est publié sur l'hôte", () => {
@@ -138,9 +175,10 @@ test('Collector : le processeur transform masque chemin, requête et méthode, a
   //  Le masquage passe en premier : batch ne regroupe que des spans déjà nettoyés.
   assert.deepEqual(liste(bloc(traces, 'processors')), ['transform/confidentialite', 'batch']);
   assert.ok(sousCles(bloc(COLLECTOR, 'processors')).includes('transform/confidentialite'));
-  //  Le masquage ne vit que dans le pipeline traces (les métriques ont le leur, D3).
+  //  Le masquage des spans ne vit que dans le pipeline traces ; les métriques n'ont que
+  //  la réduction de leur ressource (D4).
   assert.deepEqual(liste(bloc(COLLECTOR, 'service', 'pipelines', 'metrics', 'processors'))
-    .filter((p) => p.startsWith('transform')), []);
+    .filter((p) => p.startsWith('transform')), ['transform/ressource_metriques']);
   const transform = bloc(COLLECTOR, 'processors', 'transform/confidentialite');
   assert.equal(valeurEnLigne(bloc(transform, 'error_mode')), 'ignore');
   const texte = transform.join('\n');
@@ -220,15 +258,15 @@ test('Collector : deux pipelines exactement, traces et metrics, aucun pour les j
   assert.deepEqual(sousCles(bloc(COLLECTOR, 'service', 'pipelines')).sort(), ['metrics', 'traces']);
 });
 
-test('Collector : le pipeline metrics va de otlp au debug, la liste blanche avant batch (D3)', () => {
+test('Collector : le pipeline metrics va de otlp au debug et à Prometheus, la liste blanche avant batch (D3, D4)', () => {
   const metrics = bloc(COLLECTOR, 'service', 'pipelines', 'metrics');
   assert.deepEqual(liste(bloc(metrics, 'receivers')), ['otlp']);
-  assert.deepEqual(liste(bloc(metrics, 'processors')), ['filter/metriques', 'batch']);
-  assert.deepEqual(liste(bloc(metrics, 'exporters')), ['debug/metriques']);
+  assert.deepEqual(liste(bloc(metrics, 'processors')), ['filter/metriques', 'transform/ressource_metriques', 'batch']);
+  assert.deepEqual(liste(bloc(metrics, 'exporters')), ['prometheus', 'debug/metriques']);
   assert.ok(sousCles(bloc(COLLECTOR, 'processors')).includes('filter/metriques'));
   assert.equal(valeurEnLigne(bloc(COLLECTOR, 'exporters', 'debug/metriques', 'verbosity')), 'detailed');
   //  Ni masquage de spans, ni Jaeger : Jaeger ne stocke pas de métriques.
-  assert.ok(!metrics.join('\n').includes('transform'));
+  assert.ok(!metrics.join('\n').includes('transform/confidentialite'));
   assert.ok(!metrics.join('\n').includes('jaeger'));
 });
 
@@ -283,11 +321,69 @@ test('Collector : parc.station ne passe que pour les six codes du parc, écrits 
   }
 });
 
+//  Bonus D4 : le Collector expose la jauge, Prometheus vient la lire.
+
+test('Collector : l\'exportateur prometheus écoute sur 0.0.0.0:8889, oublie une série en 1 min, sans recopier la ressource (D4)', () => {
+  const exportateur = bloc(COLLECTOR, 'exporters', 'prometheus');
+  assert.ok(exportateur, 'exporters.prometheus doit exister');
+  assert.equal(valeurEnLigne(bloc(exportateur, 'endpoint')), '0.0.0.0:8889');
+  assert.equal(valeurEnLigne(bloc(exportateur, 'metric_expiration')), '1m');
+  //  Les attributs de ressource restent dans target_info, pas sur chaque série.
+  assert.equal(bloc(exportateur, 'resource_to_telemetry_conversion'), null);
+  assert.deepEqual(sousCles(exportateur).sort(), ['endpoint', 'metric_expiration']);
+  //  Seul le pipeline metrics, après la liste blanche, l'alimente.
+  assert.ok(!liste(bloc(COLLECTOR, 'service', 'pipelines', 'traces', 'exporters')).includes('prometheus'));
+});
+
+/** Les clés de ressource que l'agent du parc émet, relevées dans target_info de Prometheus. */
+const CLES_RESSOURCE_PARC = ['service.name', 'service.instance.id', 'service.version', 'host.arch', 'os.description',
+  'os.type', 'os.version', 'process.pid', 'process.runtime.description', 'process.runtime.name',
+  'process.runtime.version', 'telemetry.distro.name', 'telemetry.distro.version', 'telemetry.sdk.language',
+  'telemetry.sdk.name', 'telemetry.sdk.version'];
+
+test('Collector : la ressource des métriques est réduite aux clés de l\'agent du parc, après la liste blanche et avant batch (D4)', () => {
+  const processeurs = liste(bloc(COLLECTOR, 'service', 'pipelines', 'metrics', 'processors'));
+  assert.ok(processeurs.indexOf('filter/metriques') < processeurs.indexOf('transform/ressource_metriques'));
+  assert.ok(processeurs.indexOf('transform/ressource_metriques') < processeurs.indexOf('batch'));
+  const transform = bloc(COLLECTOR, 'processors', 'transform/ressource_metriques');
+  assert.ok(transform, 'processors.transform/ressource_metriques doit exister');
+  assert.equal(valeurEnLigne(bloc(transform, 'error_mode')), 'propagate');
+  assert.deepEqual(sousCles(transform).sort(), ['error_mode', 'metric_statements']);
+  const texte = transform.join('\n');
+  assert.match(texte, /- context: resource$/m);
+  //  Les instructions sont les éléments entre apostrophes de la liste statements.
+  const instructions = transform.map((l) => l.trim()).filter((l) => l.startsWith("- '"))
+    .map((l) => l.slice(2).replace(/^'|'$/g, ''));
+  assert.equal(instructions.length, 1);
+  const m = /^keep_keys\(resource\.attributes, \[(.*)\]\)$/.exec(instructions[0]);
+  assert.ok(m, `instruction inattendue : ${instructions[0]}`);
+  //  La liste exacte : une clé en plus deviendrait une étiquette de target_info.
+  assert.deepEqual(m[1].split(',').map((c) => c.trim().replace(/^"|"$/g, '')), CLES_RESSOURCE_PARC);
+  //  Jamais ce que l'agent retire (otel.resource.disabled.keys).
+  for (const cle of ['host.name', 'process.command_line', 'process.command_args', 'process.executable.path']) {
+    assert.ok(!CLES_RESSOURCE_PARC.includes(cle), cle);
+  }
+});
+
+test('prometheus.yml : un seul job, collector:8889, honor_labels, toutes les 5 s (D4)', () => {
+  assert.equal(valeurEnLigne(bloc(PROMETHEUS, 'global', 'scrape_interval')), '5s');
+  const jobs = PROMETHEUS.filter((l) => /^\s*- job_name:/.test(l)).map((l) => l.trim().replace(/^- job_name:\s*/, ''));
+  assert.deepEqual(jobs, ['collector']);
+  const texte = PROMETHEUS.join('\n');
+  assert.match(texte, /^\s+honor_labels: true$/m);
+  const cibles = PROMETHEUS.filter((l) => /^\s*- [\w.-]+:\d+$/.test(l)).map((l) => l.trim().slice(2));
+  assert.deepEqual(cibles, ['collector:8889']);
+  //  Un intervalle propre au job remplacerait celui de global.
+  assert.ok(!/^\s+scrape_interval:/m.test(texte.split('scrape_configs:')[1]));
+  //  La cible, le port exposé par le compose et celui de l'exportateur sont le même.
+  const port = valeurEnLigne(bloc(COLLECTOR, 'exporters', 'prometheus', 'endpoint')).split(':').at(-1);
+  assert.equal(cibles[0], `collector:${port}`);
+});
+
 //  Bonus D2 : le mode de comparaison, un fragment de configuration et une surcharge du
 //  compose, donnés en plus des deux fichiers de base, qui ne changent pas.
 const FRAGMENT = await lignesUtiles('otel-collector-comparaison.yaml');
 const SURCHARGE = await lignesUtiles('docker-compose.comparaison.yml');
-const sansGuillemets = (x) => x.replace(/^["']|["']$/g, '');
 
 test('comparaison : le pipeline traces/avant reçoit de otlp, filtre, et exporte vers le script, sans transform (D2)', () => {
   //  Le fragment ajoute un pipeline et ne redéfinit pas celui de la base.

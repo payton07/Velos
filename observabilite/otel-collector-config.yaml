@@ -1,4 +1,4 @@
-# OpenTelemetry Collector du projet (étapes B1 et B3, bonus D3 pour les métriques).
+# OpenTelemetry Collector du projet (étapes B1 et B3, bonus D3 et D4 pour les métriques).
 #
 # Le Collector est le seul point d'entrée de la télémétrie : il reçoit,
 # traite, puis exporte. Les services ne connaissent que lui ; si l'on change
@@ -88,6 +88,20 @@ processors:
         - 'Len(datapoint.attributes) != 1'
         - 'not IsMatch(datapoint.attributes["parc.station"], "^(ST-ARCEAUX|ST-COMEDIE|ST-GARE|ST-MOSSON|ST-PEYROU|ST-TRIOLET)$")'
 
+  # Bonus D4 : la ressource d'une métrique devient la série target_info de
+  # Prometheus, et le port 4318 n'est pas authentifié. Un émetteur qui imite le
+  # parc (même service, même portée, même jauge, station valide) passe
+  # filter/metriques ; sans cette règle, tout attribut qu'il met dans sa ressource
+  # (host.name, un mot de passe...) devenait une étiquette de target_info. On ne
+  # garde donc que les clés que l'agent du parc émet réellement, relevées dans
+  # target_info ; les autres sont retirées avant l'export.
+  transform/ressource_metriques:
+    error_mode: propagate
+    metric_statements:
+      - context: resource
+        statements:
+          - 'keep_keys(resource.attributes, ["service.name", "service.instance.id", "service.version", "host.arch", "os.description", "os.type", "os.version", "process.pid", "process.runtime.description", "process.runtime.name", "process.runtime.version", "telemetry.distro.name", "telemetry.distro.version", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version"])'
+
   # Regrouper les spans en lots réduit le nombre d'envois vers Jaeger. Une
   # seconde au plus d'attente, pour que la trace apparaisse vite pendant l'essai.
   batch:
@@ -110,9 +124,23 @@ exporters:
 
   # Bonus D3 : la jauge, point par point, dans les journaux du Collector
   # (`docker logs velos-collector`). C'est là que scripts/observer-disponibilites.mjs
-  # la lit ; aucun stockage de métriques n'est ajouté à la chaîne.
+  # la lit.
   debug/metriques:
     verbosity: detailed
+
+  # Bonus D4 : la même jauge, exposée au format de Prometheus sur le port 8889, que
+  # le conteneur velos-prometheus vient lire (pull). Ce port reste interne au réseau
+  # du projet : il n'est pas publié sur l'hôte.
+  #   - metric_expiration : une série qui ne reçoit plus de point pendant une minute
+  #     (le parc arrêté, ou redémarré sous un autre service.instance.id) disparaît de
+  #     la page, au lieu d'y rester avec sa dernière valeur ;
+  #   - pas de resource_to_telemetry_conversion : les attributs de ressource ne sont
+  #     pas recopiés en étiquettes sur chaque série ; ils restent dans la seule série
+  #     target_info, et chaque série de la jauge garde sa seule station en plus des
+  #     étiquettes job et instance.
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    metric_expiration: 1m
 
 service:
   pipelines:
@@ -122,11 +150,13 @@ service:
       processors: [transform/confidentialite, batch]
       exporters: [otlp_grpc/jaeger, debug]
     # Bonus D3 : pas de transform/confidentialite ici, il ne connaît que les spans ;
-    # la liste blanche passe avant le regroupement en lots.
+    # la liste blanche passe avant le regroupement en lots. Bonus D4 : la ressource
+    # est réduite aux clés de l'agent, puis ce qui a passé part aussi vers
+    # Prometheus, rien d'autre.
     metrics:
       receivers: [otlp]
-      processors: [filter/metriques, batch]
-      exporters: [debug/metriques]
+      processors: [filter/metriques, transform/ressource_metriques, batch]
+      exporters: [prometheus, debug/metriques]
   telemetry:
     logs:
       level: info
