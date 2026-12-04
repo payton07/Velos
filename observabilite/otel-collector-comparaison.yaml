@@ -1,0 +1,49 @@
+# Mode de comparaison du Collector (bonus D2) : un fragment qui s'ajoute à
+# otel-collector-config.yaml, sans le modifier.
+#
+# Le Collector fusionne les fichiers donnés par plusieurs --config
+# (docker-compose.comparaison.yml) : ce fragment ajoute un second pipeline,
+# traces/avant, au pipeline traces de la configuration de base, qui reste tel
+# quel. Le récepteur otlp donne alors une copie de chaque lot aux deux
+# pipelines : traces passe par transform/confidentialite puis part vers Jaeger
+# (l'« après »), traces/avant part sans aucun traitement vers
+# scripts/comparer-collector.mjs (l'« avant »). Comme transform modifie les
+# spans, le Collector donne à chaque pipeline sa propre copie : le masquage de
+# l'un ne touche pas l'autre.
+#
+# Le pipeline traces/avant ne transmet que les traces jouées par le script de
+# comparaison, reconnues à leur TraceId, qui commence par d2d2d2d2 (préfixe
+# choisi par le script, dans l'en-tête traceparent). Tout le reste est jeté
+# ici : on ne recopie jamais vers l'hôte les spans bruts d'une autre requête.
+
+processors:
+  # Le filtre jette les spans qui remplissent la condition : on jette donc
+  # ceux dont le TraceId ne commence pas par le préfixe. En cas d'erreur
+  # d'évaluation, propagate refuse le lot entier au lieu de le laisser passer.
+  filter/comparaison:
+    error_mode: propagate
+    traces:
+      span:
+        - 'not IsMatch(span.trace_id.string, "^d2d2d2d2")'
+
+exporters:
+  # Vers le récepteur du script de comparaison, sur l'hôte. Le type s'écrit
+  # « otlp_http » (« otlphttp » est un alias). JSON sans compression : le script
+  # lit ce qu'il reçoit avec la seule bibliothèque standard de Node.
+  # Pas de nouvelle tentative : si le script n'écoute pas, le lot est perdu, et
+  # seulement lui, puisque Jaeger est servi par l'autre pipeline.
+  otlp_http/avant:
+    endpoint: http://host.docker.internal:4319
+    encoding: json
+    compression: none
+    retry_on_failure:
+      enabled: false
+
+service:
+  pipelines:
+    # Pas de transform ici, ni de batch, ni d'export vers Jaeger : ce pipeline
+    # montre les spans tels que l'agent les envoie.
+    traces/avant:
+      receivers: [otlp]
+      processors: [filter/comparaison]
+      exporters: [otlp_http/avant]
