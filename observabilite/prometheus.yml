@@ -1,0 +1,22 @@
+# Prometheus du projet (bonus D4) : il ne lit qu'une cible, le Collector.
+#
+# Les services ne parlent jamais à Prometheus : le parc exporte sa jauge en OTLP
+# au Collector, qui la filtre (filter/metriques) puis l'expose au format de
+# Prometheus sur collector:8889, dans le réseau du projet. Prometheus vient la lire.
+
+global:
+  # Le même rythme que l'export du parc (INTERVALLE_METRIQUES_MS dans scripts/lib.mjs).
+  scrape_interval: 5s
+  scrape_timeout: 4s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: collector
+    # Le Collector écrit lui-même job (service.name, ici parc) et instance
+    # (service.instance.id) sur chaque série : on les garde, au lieu de les
+    # remplacer par collector et collector:8889, qui seraient les mêmes pour tous
+    # les services. Le job collector reste celui de la série up.
+    honor_labels: true
+    static_configs:
+      - targets:
+          - collector:8889

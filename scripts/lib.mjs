@@ -50,6 +50,12 @@ export const fichierJournal = (nom) => path.join(DOSSIER_JOURNAUX, `${nom}.log`)
 export const URL_LOCATIONS = 'http://127.0.0.1:8080';
 export const URL_PARC = 'http://127.0.0.1:8081';
 
+/**
+ * Prometheus du projet (bonus D4) : publié sur 9095 et sur la seule boucle locale,
+ * pour ne pas gêner un autre Prometheus de la machine, qui occupe souvent 9090.
+ */
+export const URL_PROMETHEUS = 'http://127.0.0.1:9095';
+
 export const existe = async (p) => fs.access(p).then(() => true, () => false);
 
 export const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
