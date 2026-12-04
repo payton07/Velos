@@ -212,3 +212,56 @@ test("Collector : l'export vers Jaeger passe par le réseau interne, jamais par 
   const exportateurs = bloc(COLLECTOR, 'exporters').join('\n');
   assert.ok(!/localhost|127\.0\.0\.1/.test(exportateurs));
 });
+
+//  Bonus D2 : le mode de comparaison, un fragment de configuration et une surcharge du
+//  compose, donnés en plus des deux fichiers de base, qui ne changent pas.
+const FRAGMENT = await lignesUtiles('otel-collector-comparaison.yaml');
+const SURCHARGE = await lignesUtiles('docker-compose.comparaison.yml');
+const sansGuillemets = (x) => x.replace(/^["']|["']$/g, '');
+
+test('comparaison : le pipeline traces/avant reçoit de otlp, filtre, et exporte vers le script, sans transform (D2)', () => {
+  //  Le fragment ajoute un pipeline et ne redéfinit pas celui de la base.
+  assert.deepEqual(sousCles(bloc(FRAGMENT, 'service', 'pipelines')), ['traces/avant']);
+  const avant = bloc(FRAGMENT, 'service', 'pipelines', 'traces/avant');
+  assert.deepEqual(liste(bloc(avant, 'receivers')), ['otlp']);
+  assert.deepEqual(liste(bloc(avant, 'processors')), ['filter/comparaison']);
+  assert.deepEqual(liste(bloc(avant, 'exporters')), ['otlp_http/avant']);
+  //  L'avant doit rester brut : ni le masquage, ni un export vers Jaeger.
+  assert.ok(!FRAGMENT.join('\n').includes('transform'));
+  assert.deepEqual(sousCles(bloc(FRAGMENT, 'exporters')), ['otlp_http/avant']);
+  assert.deepEqual(sousCles(bloc(FRAGMENT, 'processors')), ['filter/comparaison']);
+  //  Le récepteur est celui de la base : le fragment n'en déclare pas.
+  assert.ok(!FRAGMENT.some((l) => /^receivers:/.test(l)));
+});
+
+test('comparaison : le filtre ne laisse passer que les traces du script, et refuse le lot sur une erreur (D2)', async () => {
+  const { PREFIXE_COMPARAISON } = await import('../comparer-collector.mjs');
+  const filtre = bloc(FRAGMENT, 'processors', 'filter/comparaison');
+  assert.equal(valeurEnLigne(bloc(filtre, 'error_mode')), 'propagate');
+  //  Le filtre jette ce qui remplit la condition : tout TraceId sans le préfixe.
+  assert.deepEqual(liste(bloc(filtre, 'traces', 'span')),
+    [`not IsMatch(span.trace_id.string, "^${PREFIXE_COMPARAISON}")`]);
+});
+
+test('comparaison : l\'export va au récepteur du script, en JSON, sans compression ni nouvelle tentative (D2)', async () => {
+  const { PORT_ECOUTE } = await import('../comparer-collector.mjs');
+  const exportateur = bloc(FRAGMENT, 'exporters', 'otlp_http/avant');
+  assert.equal(valeurEnLigne(bloc(exportateur, 'endpoint')), `http://host.docker.internal:${PORT_ECOUTE}`);
+  assert.equal(valeurEnLigne(bloc(exportateur, 'encoding')), 'json');
+  assert.equal(valeurEnLigne(bloc(exportateur, 'compression')), 'none');
+  assert.equal(valeurEnLigne(bloc(exportateur, 'retry_on_failure', 'enabled')), 'false');
+});
+
+test('comparaison : la surcharge ne touche que le Collector, même image, même nom, mêmes ports (D2)', () => {
+  assert.deepEqual(sousCles(bloc(SURCHARGE, 'services')), ['collector']);
+  const collector = bloc(SURCHARGE, 'services', 'collector');
+  assert.equal(valeurEnLigne(bloc(collector, 'image')), valeurEnLigne(bloc(COMPOSE, 'services', 'collector', 'image')));
+  assert.equal(valeurEnLigne(bloc(collector, 'container_name')), valeurEnLigne(bloc(COMPOSE, 'services', 'collector', 'container_name')));
+  assert.deepEqual(liste(bloc(collector, 'command')).map(sansGuillemets),
+    ['--config=/etc/otel/config.yaml', '--config=/etc/otel/comparaison.yaml']);
+  assert.deepEqual(liste(bloc(collector, 'volumes')), ['./otel-collector-comparaison.yaml:/etc/otel/comparaison.yaml:ro']);
+  assert.deepEqual(liste(bloc(collector, 'extra_hosts')), ['host.docker.internal:host-gateway']);
+  assert.equal(bloc(collector, 'ports'), null);
+  //  La base garde une seule configuration : le mode normal ne connaît pas le fragment.
+  assert.deepEqual(liste(bloc(COMPOSE, 'services', 'collector', 'command')).map(sansGuillemets), ['--config=/etc/otel/config.yaml']);
+});

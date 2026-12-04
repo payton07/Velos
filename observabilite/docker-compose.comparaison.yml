@@ -1,0 +1,27 @@
+# Mode de comparaison du Collector (bonus D2) : surcharge du seul service
+# collector, à donner APRÈS docker-compose.yml, qui reste inchangé.
+#
+#     activer :
+#     docker compose -f observabilite/docker-compose.yml -f observabilite/docker-compose.comparaison.yml up -d --no-deps collector
+#     revenir au mode normal :
+#     docker compose -f observabilite/docker-compose.yml up -d --no-deps collector
+#
+# --no-deps : on ne recrée que le Collector ; Jaeger garde ses traces.
+# Le Collector lit sa configuration de base, puis le fragment
+# otel-collector-comparaison.yaml, qui ajoute le pipeline traces/avant. Ses
+# ports, son image et son nom ne changent pas : les agents et le navigateur ne
+# voient aucune différence.
+
+services:
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.162.0
+    container_name: velos-collector
+    # Une liste remplace la précédente : on redonne la configuration de base.
+    command: ["--config=/etc/otel/config.yaml", "--config=/etc/otel/comparaison.yaml"]
+    volumes:
+      - ./otel-collector-comparaison.yaml:/etc/otel/comparaison.yaml:ro
+    # Le pipeline traces/avant exporte vers le script de comparaison, qui écoute
+    # sur l'hôte (port 4319). Docker Desktop connaît déjà ce nom ; sous Linux,
+    # host-gateway le fait pointer vers l'hôte.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
