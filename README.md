@@ -29,19 +29,13 @@ Rien n'est à déplacer ni à renommer ensuite.
 
 ### Partir du dépôt Git
 
-Le code de ce rendu est dans un dépôt Git, qui tient le rôle de `starter.zip`.
-`resources.zip` et `examples.zip` restent à télécharger sur Moodle : ce sont les ressources de l'enseignant, et le dépôt ne les contient pas.
+Le code de ce rendu est dans un dépôt Git, qui tient lieu des trois archives.
+Il contient aussi `resources/` et `examples/`, recopiés tels quels depuis `resources.zip` et `examples.zip` : rien n'est à télécharger sur Moodle, le projet se construit et se lance à partir du seul dépôt (ou du dossier `source/` de l'archive de rendu, qui en est une copie).
 
 ```
 git clone https://github.com/payton07/Velos.git velos-tp3
-# les deux archives de Moodle se placent à côté de velos-tp3/, puis on les extrait ici
-unzip resources.zip
-unzip examples.zip
 cd velos-tp3
 ```
-
-Comme elles portent la racine `velos-tp3/`, on les extrait dans le dossier qui **contient** `velos-tp3/`, et non dedans : on obtient `velos-tp3/resources/` et `velos-tp3/examples/`.
-Sans `unzip`, l'extracteur du système fait la même chose, à condition de choisir ce même dossier.
 
 Dans les blocs de commandes de ce README, une ligne qui commence par `#` est une indication : elle ne se tape pas, et un shell l'ignore de toute façon.
 Chaque autre ligne se copie telle quelle dans `sh` ou `zsh` ; ce qui est entre `<` et `>` est à remplacer par la valeur indiquée.
@@ -782,8 +776,8 @@ velos-tp3/
 `-- .gitignore
 ```
 
-`resources/` et `examples/` viennent des deux autres archives (voir §0) ;
-`starter.zip` ne les contient pas.
+`resources/` et `examples/` viennent des deux autres archives de Moodle (voir §0) ;
+on les a versionnés tels quels, pour que le dépôt se suffise à lui-même.
 
 ---
 

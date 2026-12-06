@@ -30,10 +30,6 @@ Thumbs.db
 *.log
 captures/
 
-# Ressources de l'enseignant : copiées depuis Moodle, jamais versionnées.
-/resources/
-/examples/
-
 # Sorties générées par les exécutions (journaux, preuves) et rendu.
 /journaux/
 /preuves/
