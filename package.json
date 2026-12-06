@@ -9,6 +9,7 @@
     "locations": "node scripts/demarrer.mjs locations",
     "frontend": "cd frontend && npm start",
     "environnement": "node scripts/verifier-environnement.mjs",
+    "instrumenter": "node scripts/instrumenter-spoon.mjs",
     "test:scripts": "node --test scripts/test/*.test.mjs"
   }
 }
