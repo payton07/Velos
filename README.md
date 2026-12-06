@@ -120,6 +120,7 @@ Voici ce qu'on y a ajouté.
 - **Une comparaison avant / après du Collector** (bonus D2, §12) : un mode de comparaison, qui ne change pas la configuration de base, et `comparer-collector.mjs`, qui montre sur la même trace ce que le masquage retire ou remplace.
 - **Une métrique** (bonus D3, §13) : la jauge `parc.velos.disponibles`, le nombre de vélos retirables par station, exportée par le parc toutes les 5 s, et `observer-disponibilites.mjs`, qui la lit à la sortie du Collector et la compare à l'API.
 - **Un second backend, Prometheus** (bonus D4, §14) : le Collector expose la jauge au format de Prometheus sur un port interne (8889), un conteneur `velos-prometheus` la lit toutes les 5 s et la garde en séries temporelles, lisibles sur **http://127.0.0.1:9095** ; `interroger-prometheus.mjs` interroge son API, compare la série à l'API du parc et contrôle ses étiquettes.
+- **Une instrumentation par transformation de source** (bonus D1, §15) : un outil à part, `outils/instrumenteur-spoon/`, lit chaque service avec Spoon et pose `@WithSpan` sur les méthodes que désigne une règle écrite (R-D1), dans une copie du module (`target/spoon/<service>/`) ; `instrumenter-spoon.mjs` construit et teste ces copies, et `comparer-spoon.mjs` rejoue les mêmes requêtes sur les services d'origine puis sur les copies. Les sources de `parc/` et `locations/` ne changent pas.
 
 Un changement de comportement est assumé.
 Un code de station **mal formé** (qui ne suit pas `ST-` puis 2 à 20 majuscules) est refusé en **400** par le service des locations, avant d'atteindre le métier, au lieu du 404 que renvoyait le parc : un texte quelconque tapé à cet endroit (un mot de passe, une adresse) ne part ainsi jamais au parc et ne peut finir dans aucun journal.
@@ -181,6 +182,7 @@ Après `requetes-hostiles.mjs`, la sentinelle passe sur les journaux comme sur J
 | OpenTelemetry Collector  | **0.162.0**, distribution contrib (image Docker `otel/opentelemetry-collector-contrib` épinglée, pour le processeur `transform`) |
 | Jaeger                   | **2.22.0** (image Docker épinglée)          |
 | Prometheus               | **3.5.0** (image Docker `prom/prometheus:v3.5.0` épinglée, bonus D4) |
+| Spoon                    | **11.5.0** (`spoon-core`, dans l'outil `outils/instrumenteur-spoon/` seulement, bonus D1 ; aucun service n'en dépend) |
 | API OpenTelemetry Java   | **1.66.0** (BOM importé, aligné sur l'agent) · annotations **2.32.0** |
 | `@opentelemetry/api`     | **1.9.1** (version exacte, la 1.10.0 bloquerait le SDK du navigateur) |
 | `@opentelemetry/sdk-trace-web` | **2.12.1** (fournisseur de traces du navigateur) |
@@ -505,9 +507,11 @@ Ce qu'elle ne permet pas de dire : un total sûr dans la durée. Les journaux ne
 | parc | `mvn -f parc/pom.xml test` | 44 |
 | locations | `mvn -f locations/pom.xml test` | 76 |
 | frontal | `cd frontend && npm test -- --watch=false && cd ..` | 40, en 5 fichiers |
-| scripts | `node --test scripts/test/*.test.mjs` | 201 |
+| scripts | `node --test scripts/test/*.test.mjs` | 217 |
+| outil Spoon (bonus D1) | `mvn -f outils/instrumenteur-spoon/pom.xml test` | 24 |
 
-Les 201 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 197 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
+Les 217 tests de scripts supposent l'agent téléchargé (`node resources/telecharger-agent.mjs`, §0) : sans lui, 213 passent et 4 sont sautés (`lib-agent.test.mjs`), sans échec.
+Les 24 tests de l'outil Spoon (§15) lisent un petit module d'essai (`src/test/resources/essais/`) : ni les services ni Maven ne sont appelés.
 Les tests des services ne demandent ni réseau ni base externe.
 `ServiceLocationsTest` n'utilise même pas Spring : le parc y est remplacé par un double de quelques lignes, et l'horloge par une horloge à pas fixe.
 Dans un terminal, `npm test` seul reste en mode surveillance après le premier passage ; `--watch=false` le fait s'arrêter, avec un code de sortie qui dit si les tests passent.
@@ -545,14 +549,14 @@ node resources/verifier-confidentialite.mjs --journaux preuves
 | `mvn -f parc/pom.xml test` | `Tests run: 44, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `mvn -f locations/pom.xml test` | `Tests run: 76, Failures: 0, Errors: 0`, puis `BUILD SUCCESS` |
 | `npm test -- --watch=false` | `Test Files 5 passed (5)`, `Tests 40 passed (40)` |
-| `node --test scripts/test/*.test.mjs` | `# pass 201`, `# fail 0` (sans l'agent : `# pass 197`, `# skipped 4`) |
+| `node --test scripts/test/*.test.mjs` | `# pass 217`, `# fail 0` (sans l'agent : `# pass 213`, `# skipped 4`) |
 | `docker compose ... down`, puis `up -d` | `velos-jaeger`, `velos-collector` et `velos-prometheus` démarrés, Jaeger et Prometheus vides |
 | `demarrer.mjs parc --agent`, `locations --agent` | une ligne `demarrage du service ... avec l'agent OpenTelemetry`, puis le service écoute sur 8081 et 8080 |
 | `verifier-fonctionnel.mjs` | `OK : le socle fonctionnel est conforme (21 contrôles).` |
 | `npm start`, puis un geste | la page sur http://localhost:4200 ; « Louer » ouvre une location, « Rendre » la clôt, chacun en une trace sous `velos-frontend` |
 | `requetes-hostiles.mjs` | 22 lignes `OK`, une par requête (dont quatre rejetées par Tomcat en 400 : `%2F`, `%5C` et deux `Host` piégés), puis 2 lignes `OK` pour les journaux, chacun avec une seule ligne ajoutée (`location.echec` motif `abonne_refuse`, `parc.mouvement_refuse` station `inconnue`), et enfin `OK : 22 requêtes hostiles, rien de saisi n'est ressorti.` |
 | `verifier-confidentialite.mjs` | `journaux/locations.log`, `journaux/parc.log`, puis les services `parc` et `locations` de Jaeger, à 0 partout, et `OK : 4 source(s) inspectée(s).` ; après le geste du navigateur, le service `velos-frontend` s'y ajoute (5 sources) |
-| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) ; après l'observation du §13, `preuves/metriques/disponibilites.txt` aussi (`OK : 27 source(s) inspectée(s).`) ; après `interroger-prometheus.mjs` (§14), `preuves/metriques/prometheus.txt` et `prometheus-series.json` aussi (`OK : 29 source(s) inspectée(s).`) |
+| `verifier-confidentialite.mjs --journaux preuves` | sur une copie fraîche, `preuves/` n'existe pas encore : le script le dit, n'inspecte que Jaeger et rend `OK : 2 source(s) inspectée(s).` ; après la séquence du §7, les 13 fichiers de `preuves/` sont à 0 partout, et `OK : 15 source(s) inspectée(s).` (une de plus avec `velos-frontend`) ; après la comparaison du §12, les 11 fichiers de `preuves/collector/` s'y ajoutent, à 0 eux aussi (`OK : 26 source(s) inspectée(s).`) ; après l'observation du §13, `preuves/metriques/disponibilites.txt` aussi (`OK : 27 source(s) inspectée(s).`) ; après `interroger-prometheus.mjs` (§14), `preuves/metriques/prometheus.txt` et `prometheus-series.json` aussi (`OK : 29 source(s) inspectée(s).`) ; après `instrumenter-spoon.mjs` et `comparer-spoon.mjs` (§15), les neuf fichiers texte et JSON de `preuves/spoon/` aussi (`<service>-regle.txt`, `<service>-regle.json`, `<service>-naif.txt`, `<service>-verification.txt` et `comparaison.txt` ; la sentinelle ne lit pas les `.diff`), soit `OK : 38 source(s) inspectée(s).` |
 
 Le point de contrôle de chaque étape se rejoue avec sa commande :
 
@@ -565,10 +569,11 @@ Le point de contrôle de chaque étape se rejoue avec sa commande :
 | B4 | `node scripts/controler-correlation.mjs` | chaque ligne retrouve son span de même TraceId et de même SpanId (§6) |
 | C1 | `node scripts/scenarios-ajoutes.mjs`, puis `--parc-arrete` | code 0 : statuts conformes et but d'observation visible pour 8, 9 et 10 (§7) |
 | C2 | `node scripts/diagnostiquer.mjs` | code 0 : Q1 et Q2 établies, preuves dans `preuves/diagnostics/` (§7) |
-| C3.2 | les quatre commandes de test ci-dessus | 44, 76, 40 et 201 tests, aucun échec |
+| C3.2 | les quatre commandes de test ci-dessus | 44, 76, 40 et 217 tests, aucun échec |
 | D2 (bonus) | `node scripts/comparer-collector.mjs`, le Collector en mode de comparaison (§12) | code 0 : sur les cinq traces, chaque effet attendu du masquage est observé, le reste est identique, autant de spans des deux côtés ; preuves dans `preuves/collector/` |
 | D3 (bonus) | `node scripts/observer-disponibilites.mjs`, la chaîne lancée et les deux services démarrés avec `--agent` (§13) | code 0 en 40 s environ : à chaque lecture, la jauge égale `velosDisponibles` de `GET /stations` pour les six stations, `ST-MOSSON` passe de 3 à 0 puis revient à 3, la septième ouverture reçoit 409 ; preuve dans `preuves/metriques/disponibilites.txt` |
 | D4 (bonus) | `node scripts/interroger-prometheus.mjs`, la chaîne lancée, le parc démarré avec `--agent`, et `observer-disponibilites.mjs` joué moins de dix minutes avant (§14) | code 0 en quelques secondes : la cible `collector` est `up`, `parc_velos_disponibles` égale `GET /stations` pour les six stations, `count` vaut 6 pour une seule instance, la suite de `ST-MOSSON` passe de 3 à 0 puis revient à 3, chaque étiquette est dans la liste blanche ; preuves dans `preuves/metriques/prometheus.txt` et `prometheus-series.json` |
+| D1 (bonus) | `node scripts/instrumenter-spoon.mjs tous`, puis `node scripts/comparer-spoon.mjs`, la chaîne lancée et les ports 8080 et 8081 libres (§15) | code 0 pour chacun : les copies transformées se construisent avec 44 et 76 tests réussis, la vérification par le modèle les trouve identiques à l'original une fois retirées les annotations de la règle, les sources d'origine restent intactes ; au rejeu, chaque requête garde son statut, aucun span ne disparaît, les spans ajoutés sont ceux attendus ; preuves dans `preuves/spoon/` |
 
 Pour finir : `Ctrl-C` dans les terminaux 1, 2 et 3 (le terminal 4 n'a rien qui tourne), puis `docker compose -f observabilite/docker-compose.yml down`.
 
@@ -756,6 +761,8 @@ velos-tp3/
 |   |-- comparer-collector.mjs la même trace avant et après le Collector (bonus D2)
 |   |-- observer-disponibilites.mjs la jauge des vélos disponibles, lue dans le Collector (bonus D3)
 |   |-- interroger-prometheus.mjs   la même jauge, lue dans Prometheus, et ses étiquettes (bonus D4)
+|   |-- instrumenter-spoon.mjs la règle R-D1 appliquée par Spoon, copies construites et testées (bonus D1)
+|   |-- comparer-spoon.mjs     les mêmes requêtes avant et après la transformation (bonus D1)
 |   |-- lib.mjs                fonctions communes, dont les options de l'agent
 |   `-- test/                  les tests des scripts (node --test)
 |-- journaux/             (produit, non versionné) parc.log et locations.log, en JSON
@@ -763,10 +770,14 @@ velos-tp3/
 |   |-- scenarios/  traces/  journaux/
 |   |-- diagnostics/      lenteur.txt, echec.txt, traces/<traceId>.json
 |   |-- collector/        comparaison.txt, <traceId>.avant.json, <traceId>.apres.json
-|   `-- metriques/        disponibilites.txt, prometheus.txt, prometheus-series.json
+|   |-- metriques/        disponibilites.txt, prometheus.txt, prometheus-series.json
+|   `-- spoon/            <service>.diff, -regle.txt et .json, -naif.txt, -verification.txt, comparaison.txt
+|-- outils/
+|   `-- instrumenteur-spoon/  bonus D1 : l'outil Spoon, module Maven autonome (pom, sources, tests, module d'essai)
+|-- target/spoon/         (produit, non versionné) les copies transformées des services, leurs rapports et journaux
 |-- resources/            (resources.zip) scenarios, controles, sentinelle, agent
 |-- examples/             (examples.zip)  micro-exemple Java, deux lecteurs
-|-- package.json          raccourcis : npm run parc, locations, frontend, environnement, test:scripts
+|-- package.json          raccourcis : npm run parc, locations, frontend, environnement, instrumenter, test:scripts
 |-- opentelemetry-javaagent.jar  (téléchargé, non versionné) l'agent Java OpenTelemetry
 `-- .gitignore
 ```
@@ -1243,3 +1254,184 @@ navigateur         --OTLP/HTTP :4318--/      |   |
 
 Sur une chaîne recréée et des services frais, dans cet ordre : `verifier-fonctionnel.mjs` (21 contrôles), `requetes-hostiles.mjs` (22 requêtes), la sentinelle sur `journaux` et Jaeger (4 sources, à 0), puis les sept scénarios, les contrôles B1 et B2 de `controler-traces.mjs` (le B3 demande un geste du navigateur), la comparaison de D2 (code 0, puis retour au mode normal), `observer-disponibilites.mjs` (code 0), `interroger-prometheus.mjs` (code 0) et la sentinelle sur `preuves` (`OK : 29 source(s) inspectée(s).`).
 `interroger-prometheus.mjs` a aussi rendu 0 deux fois de suite sur une exécution précédente.
+
+---
+
+## 15. Bonus : D1, instrumenter par transformation de source, avec Spoon
+
+### La règle R-D1
+
+> Toute méthode publique, d'instance, non abstraite, écrite dans le source, d'une classe annotée `@Service` ou `@Component` d'un paquet dont le nom finit par `.service`, reçoit `@WithSpan("<préfixe>.<nom_de_la_méthode_en_snake_case>")`, sans aucun `@SpanAttribute`.
+> Préfixes : `ServiceLocations` → `location`, `Abonnes` → `abonne`, `ServiceParc` → `parc` ; une autre classe candidate arrête l'outil.
+
+Une méthode qui remplit ces conditions est quand même écartée, avec un code, dans quatre cas :
+
+| Code | La méthode... |
+| ---- | ------------- |
+| `DEJA_WITHSPAN` | porte déjà `@WithSpan` |
+| `SPAN_EXPLICITE` | ouvre un span explicite (`spanBuilder`) |
+| `SPAN_COURANT` | lit `Span.current()`, directement ou par une méthode de sa classe (calculé par point fixe) |
+| `FAUTE_RECOPIE_PARAMETRE` | construit une exception dont un argument lit un de ses paramètres, y compris dans un lambda, ou passe un de ses paramètres à une méthode de sa classe déjà écartée pour ce motif (point fixe) |
+
+Les méthodes qui ne remplissent pas les conditions sont listées aussi, avec `HORS_COMPOSANT`, `NON_PUBLIQUE`, `STATIQUE` ou `ABSTRAITE` : le rapport a une ligne par méthode écrite de la couche service, et aucune n'est passée sous silence.
+
+### Pourquoi ces points
+
+- **La couche service, et elle seule.** C'est là que sont les opérations du métier (§2), et c'est la seule couche que l'agent ne voit pas : le contrôleur est déjà le span SERVER de la requête, et les dépôts sont déjà couverts par Spring Data, Hibernate et JDBC. Un span de plus sur un contrôleur ou un dépôt doublerait un span existant, ce que le §3 range dans le bruit.
+- **Publique, d'instance, dans un composant.** C'est le contrat de la couche, ce que le contrôleur appelle. Une méthode privée ou statique est une étape interne (`refus`, `motifDe`, `attendre`, `domaineDe`) : un span par étape interne serait du bruit, et l'agent les instrumenterait aussi bien, puisqu'il réécrit le bytecode de la méthode annotée, quelle qu'elle soit.
+- **Le nom.** `<préfixe>.<méthode>` a la forme de nos noms écrits à la main (`abonne.verification`, `parc.consolidation_indice`) et de ce que le contrôle 5 de `controler-traces.mjs` exige (`NOM_METIER`) : l'outil refuse de produire un nom qui ne le satisferait pas.
+- **Aucun `@SpanAttribute`.** Les paramètres de la couche service sont des saisies : un code de station tapé par l'utilisateur, une référence, l'adresse et le mot de passe de `Abonnes.verifier`. Une règle ne sait pas lequel est sûr ; elle n'en publie donc aucun (§3, minimisation).
+- **`DEJA_WITHSPAN` et `SPAN_EXPLICITE`.** Une seconde passe ne doit rien changer, et une méthode qui a déjà son span (`ouvrir`, `restituer`, `indiceRotation`, `publierDisponibilitesInitiales`) en aurait deux, l'un autour de l'autre, et l'annotation enregistrerait en plus l'exception que le span explicite s'interdit d'enregistrer.
+- **`SPAN_COURANT`.** `ServiceParc.refus` ajoute l'événement `parc.mouvement_refuse` sur `Span.current()`, qui est aujourd'hui le span SERVER du retrait. Sous `@WithSpan`, le span courant de `retirer` et de `deposer` deviendrait le nouveau span : l'événement changerait de span, le contrôle 6 de `controler-traces.mjs` échouerait, et la ligne de journal `parc.mouvement_refuse` porterait un autre `span_id` que celui que vérifie `controler-correlation.mjs`.
+- **`FAUTE_RECOPIE_PARAMETRE`.** Sur une méthode annotée qui lève une exception, l'agent enregistre l'exception sur le span, message compris. Or `StationIntrouvable`, `LocationIntrouvable` et `MouvementImpossible` recopient le code ou la référence reçus. `requetes-hostiles.mjs` envoie au parc `GET /stations/<adresse>` : `ServiceParc.station(code)` lève alors une faute dont le message contient l'adresse, et ce message finirait dans Jaeger. C'est ce que le §3 interdit (« on n'appelle jamais `recordException` ») ; seule `abonne.verification` porte une exception, au message fixe. On l'a déduit du code ; on n'a pas joué la règle naïve sur les services.
+
+### L'outil : le modèle, pas le texte
+
+`outils/instrumenteur-spoon/` est un module Maven autonome (Java 17, Spoon 11.5.0, sans parent Spring) : aucun service n'en dépend, et il ne fait partie d'aucun jar livré.
+
+- `Instrumenteur` construit le modèle Spoon de `src/main/java` du service (niveau Java 17, commentaires gardés, classpath du service calculé par `mvn dependency:build-classpath` pour résoudre `Span`, `Tracer` et les annotations de Spring).
+- `RegleInstrumentation` décide, en lisant le modèle : modificateurs, noms complets des annotations, appels (`spanBuilder` ; `current` dont le type déclarant est `io.opentelemetry.api.trace.Span`), constructions d'objets dont le type est un sous-type de `Throwable`, et lectures de variables dont la déclaration est un paramètre de la méthode (et non d'un lambda). Les deux motifs transitifs sont des points fixes sur les appels et les références de méthode internes à la classe.
+- `ProcesseurWithSpan` (un `AbstractProcessor<CtMethod<?>>`) pose l'annotation avec `Factory.Annotation().annotate(methode, WithSpan.class, "value", nom)` et ajoute un `CtImport` à l'unité de compilation, une seule fois. Aucun `createCodeSnippet`, aucune expression régulière sur le source.
+- `Instrumenteur.imprimer` écrit chaque unité modifiée **en entier depuis le modèle**, avec l'imprimante standard de Spoon (`DefaultJavaPrettyPrinter`, imports automatiques, commentaires du modèle). Rien n'est inséré dans le texte d'origine. On avait d'abord pris le `SniperJavaPrettyPrinter`, qui ne réimprime que ce qui a changé ; dans sa version 11.5.0, il est inutilisable sur ce code : sur `ServiceLocations`, il s'arrête sur le record privé `Motif` (`CtRecordImpl does not have CtRole.TYPE`), et sur `ServiceParc` il colle l'annotation au mot-clé (`@WithSpan("parc.stations")public List<Station> stations()`) ; devant une Javadoc, il la place avant le commentaire. Le prix de l'imprimante standard : elle réimprime toute l'unité à sa façon (imports regroupés et triés, lignes vides, Javadoc d'une ligne étalée sur trois, expressions longues sur une seule ligne), si bien que le diff texte n'est plus lisible comme preuve.
+- `VerificationModele` (`--verifier`) remplace donc le diff texte comme preuve. Il relit avec Spoon l'original et la copie, rejoue la règle sur l'original pour savoir quelles méthodes devaient être annotées et sous quel nom, vérifie dans le modèle de la copie que chacune porte ce `@WithSpan`, retire ces annotations (et l'import de `WithSpan` s'il ne sert plus), puis imprime chaque unité des deux côtés avec la même imprimante : les textes doivent être identiques. Les fichiers que la règle ne touche pas doivent l'être octet pour octet. Une constante changée, un nom de span faux, une annotation de plus ou un fichier non réécrit modifié le font échouer (tests JUnit).
+- La sortie est une copie octet pour octet du module (sans son `target/`), où seules les unités modifiées sont réécrites (une par service ici : `ServiceParc.java`, `ServiceLocations.java`). L'outil refuse une sortie située dans `parc/`, dans `locations/` ou dans le module lu, et une sortie non vide. Il écrit un rapport `.txt` et `.json` trié, sans date, sans chemin absolu et sans nom de paramètre (les signatures ne portent que des types).
+- Avec `--sans-garde`, il applique la règle naïve, sans `SPAN_COURANT` ni `FAUTE_RECOPIE_PARAMETRE`, et n'écrit que son rapport.
+
+### Commandes
+
+Depuis la racine, après la construction du §5 :
+
+```
+node scripts/instrumenter-spoon.mjs tous     # ou parc, ou locations ; npm run instrumenter -- tous
+docker compose -f observabilite/docker-compose.yml up -d
+node scripts/comparer-spoon.mjs              # ports 8080 et 8081 libres : il démarre lui-même les services
+```
+
+`instrumenter-spoon.mjs` vérifie que `git status --porcelain parc locations` est vide avant et après, construit l'outil avec ses 24 tests, puis, pour chaque service : calcule son classpath, vide `target/spoon/<service>/`, y écrit la copie transformée, applique la règle naïve, construit la copie (`mvn clean package`, tests compris), garde le diff texte (`git diff --no-index -U0`, informatif) et lance la vérification par le modèle. Il rend 0 si chaque copie se construit avec 44 et 76 tests réussis et si la vérification rend 0 avec les mêmes noms de span que le rapport ; 1 sinon, ou si une preuve contiendrait le mot de passe ou l'adresse ; 2 si les sources d'origine sont modifiées ou si l'outil ne se construit pas. En code 0, il écrit `preuves/spoon/<service>.diff`, `<service>-regle.txt` et `.json`, `<service>-naif.txt` et `<service>-verification.txt`. Il dure environ 80 s ici.
+
+`comparer-spoon.mjs` démarre les jars d'origine avec l'agent (les options de `demarrer.mjs --agent`, journaux dans `target/spoon/journaux/`), joue neuf requêtes, chacune avec un `traceparent` dont le TraceId commence par `d1d1d1d1`, attend que Jaeger ait toutes les traces, arrête les services, puis recommence avec les jars transformés. Les valeurs sont factices : l'ouverture est faite avec un abonné inventé (401), le rapport, la restitution et la lecture visent `L-9999` (404), et le parc reçoit un retrait et une lecture à `ST-AILLEURS` (404). Il rend 0 si chaque requête a le même statut des deux côtés, si aucun span ne disparaît, si les spans ajoutés sont exactement ceux attendus, sans événement `exception`, et si `parc.mouvement_refuse` reste sur le span SERVER du retrait ; il écrit alors `preuves/spoon/comparaison.txt`. Il arrête tout ce qu'il a démarré, y compris en cas d'erreur.
+
+### Ce que l'outil a décidé
+
+Extrait de `preuves/spoon/parc-regle.txt` :
+
+```
+ECARTEE  ServiceParc          attendre(int)                     NON_PUBLIQUE
+ECARTEE  ServiceParc          deposer(String, String)           SPAN_COURANT (via refus(String, String, String, E))
+ANNOTEE  ServiceParc          disponibles(String)               @WithSpan("parc.disponibles")
+ECARTEE  ServiceParc          indiceRotation(String)            SPAN_EXPLICITE
+ECARTEE  ServiceParc          publierDisponibilitesInitiales()  SPAN_EXPLICITE
+ECARTEE  ServiceParc          refus(String, String, String, E)  NON_PUBLIQUE
+ECARTEE  ServiceParc          retirer(String)                   SPAN_COURANT (via refus(String, String, String, E))
+ECARTEE  ServiceParc          station(String)                   FAUTE_RECOPIE_PARAMETRE (construit StationIntrouvable avec un paramètre)
+ANNOTEE  ServiceParc          stations()                        @WithSpan("parc.stations")
+ECARTEE  StationIndisponible  code()                            HORS_COMPOSANT
+ECARTEE  StationIntrouvable   code()                            HORS_COMPOSANT
+
+Totaux : 11 méthode(s) examinée(s), 2 annotée(s), 9 écartée(s)
+```
+
+Et de `preuves/spoon/locations-regle.txt` :
+
+```
+ECARTEE  Abonnes           domaineDe(String)                                      STATIQUE
+ECARTEE  Abonnes           empreinte(String)                                      NON_PUBLIQUE
+ECARTEE  Abonnes           verifier(String, String)                               DEJA_WITHSPAN
+ECARTEE  ServiceLocations  echec(Span, String, String, String, RuntimeException)  NON_PUBLIQUE
+ECARTEE  ServiceLocations  location(String)                                       FAUTE_RECOPIE_PARAMETRE (construit LocationIntrouvable avec un paramètre)
+ANNOTEE  ServiceLocations  locations()                                            @WithSpan("location.locations")
+ECARTEE  ServiceLocations  motifDe(RuntimeException)                              NON_PUBLIQUE
+ECARTEE  ServiceLocations  ouvrir(String, String, String)                         SPAN_EXPLICITE
+ECARTEE  ServiceLocations  rapport(String)                                        FAUTE_RECOPIE_PARAMETRE (via location(String))
+ECARTEE  ServiceLocations  restituer(String, String)                              SPAN_EXPLICITE
+ANNOTEE  ServiceLocations  stations()                                             @WithSpan("location.stations")
+
+Totaux : 11 méthode(s) examinée(s), 2 annotée(s), 9 écartée(s)
+```
+
+`station(String)` est écartée par le lambda de `orElseThrow(() -> new StationIntrouvable(code))` ; `rapport(String)` par transitivité, parce qu'elle passe sa référence à `location(String)`. `retirer` et `deposer` construisent aussi des fautes qui recopient le code, mais ne portent que le premier motif dans l'ordre des codes.
+
+La preuve par le modèle (`preuves/spoon/parc-verification.txt`) :
+
+```
+ANNOTEE ServiceParc#disponibles(String) @WithSpan("parc.disponibles"), retirée du modèle de la copie
+ANNOTEE ServiceParc#stations() @WithSpan("parc.stations"), retirée du modèle de la copie
+modèle  24 unité(s) imprimée(s) des deux côtés, 24 identique(s) après retrait des annotations de la règle
+octets  31 fichier(s) identique(s) octet pour octet ; réécrit(s) : src/main/java/hai913i/tp3/parc/service/ServiceParc.java
+OK : la copie ne diffère de l'original que par les annotations de la règle.
+```
+
+Pour les locations : 36 unités identiques, 49 fichiers identiques octet pour octet, seul `ServiceLocations.java` réécrit. Le diff texte (`preuves/spoon/parc.diff`) compte 61 lignes ajoutées et 69 retirées pour le parc (54 et 57 pour les locations), dont les deux annotations ; le reste est la mise en forme de l'imprimante, par exemple :
+
+```
+@@ -61,2 +59,3 @@ public class ServiceParc {
+-    private static final AttributeKey<Long> VELOS_CONSOLIDES =
+-            AttributeKey.longKey("parc.velos_consolides");
++
++    private static final AttributeKey<Long> VELOS_CONSOLIDES = AttributeKey.longKey("parc.velos_consolides");
++
+```
+
+### Le projet transformé se construit et ses tests passent
+
+```
+=== parc ===
+  Tests run: 44, Failures: 0, Errors: 0, Skipped: 0   BUILD SUCCESS
+  OK : la copie ne diffère de l'original que par les annotations de la règle.
+=== locations ===
+  Tests run: 76, Failures: 0, Errors: 0, Skipped: 0   BUILD SUCCESS
+  OK : la copie ne diffère de l'original que par les annotations de la règle.
+```
+
+Ce sont les 44 et 76 tests des services, joués sur les copies réimprimées, record privé `Motif` compris. Ils passent sans changement parce que, sans agent, `@WithSpan` n'a aucun effet : il ne fait que marquer la méthode. C'est aussi leur limite : ils prouvent que la transformation ne casse ni la compilation ni le comportement, pas que les spans sont bons ; c'est le rôle du rejeu. Deux exécutions de suite donnent des preuves identiques (`diff -r` vide), et `git status` reste vide sur `parc/` et `locations/`.
+
+Les 24 tests de l'outil couvrent, sur le module d'essai, chaque motif d'exclusion, le lambda, le paramètre d'un lambda (qui ne compte pas), un appel avec une constante (qui ne compte pas), la transitivité sur deux niveaux, `Span.current()` direct, par une méthode et par une référence de méthode, le paramètre `motDePasse` resté sans `@SpanAttribute`, l'import unique, une seconde passe identique au caractère près, les fichiers non modifiés recopiés octet pour octet, les commentaires gardés, le rapport sans nom de paramètre, la vérification par le modèle (acceptée sur la copie, refusée sur une copie non transformée et sur quatre modifications en plus de l'annotation), et le refus des sorties dans un service. On a vérifié qu'ils mordent : compter le paramètre d'un lambda, couper le point fixe après un tour, retirer `SPAN_COURANT` (trois tests en échec chaque fois), ou ne plus comparer les unités imprimées dans la vérification (un test en échec).
+
+### Comparaison avec l'instrumentation écrite à la main
+
+**Ce que la règle attrape qu'on avait oublié.** À la main, on avait posé des spans là où une question les demandait (Q1 à Q3) : l'ouverture, la restitution, la consolidation, la vérification de l'abonné. Les lectures, elles, n'avaient aucun span du métier. La règle en pose quatre : `location.stations` (le relais vers le parc de `GET /stations`), `location.locations`, `parc.stations` et `parc.disponibles`. Le dernier révèle une lecture en 1 + N : `ParcController.lister` appelle `stations()` une fois, puis `disponibles(code)` une fois par station, soit six requêtes SQL de plus pour une liste de six stations, et autant de spans `parc.disponibles`. L'agent montrait déjà ces requêtes SQL, mais à plat sous le span SERVER ; avec la règle, chacune est rangée sous l'appel du métier qui l'a faite.
+
+**Ce qu'elle produit qu'on n'aurait pas écrit.** Ces six spans par liste, et un de plus après chaque retrait ou dépôt réussi (`ParcController` relit `disponibles(code)` pour sa réponse), que personne ne demande : c'est le coût en bruit d'une règle mécanique. Chaque span ajouté porte aussi les quatre attributs que l'agent pose sur un `@WithSpan` : `code.namespace` (la classe), `code.function` (la méthode), `thread.id` et `thread.name`, qu'on n'avait mis sur aucun span manuel.
+
+Le rejeu (`preuves/spoon/comparaison.txt`, code 0, chaîne recréée, les deux versions démarrées par le script) :
+
+| Requête | Statut | Spans avant | Spans après | Spans ajoutés | Durée de la requête, avant puis après |
+| ------- | ------ | ----------- | ----------- | ------------- | ------------------------------------- |
+| locations `GET /stations` | 200 | 24 | 32 | `location.stations` x1, `parc.stations` x1, `parc.disponibles` x6 | 11,2 ms, 16,4 ms |
+| parc `GET /stations` | 200 | 22 | 29 | `parc.stations` x1, `parc.disponibles` x6 | 6,9 ms, 7,5 ms |
+| locations `GET /locations` | 200 | 4 | 5 | `location.locations` x1 | 446,2 ms, 459,7 ms |
+| ouverture, abonné factice | 401 | 3 | 3 | aucun | 86,1 ms, 84,6 ms |
+| rapport de `L-9999` | 404 | 5 | 5 | aucun | 29,6 ms, 31,6 ms |
+| restitution de `L-9999` | 404 | 6 | 6 | aucun | 5,3 ms, 5,6 ms |
+| lecture de `L-9999` | 404 | 5 | 5 | aucun | 2,1 ms, 2,2 ms |
+| parc, retrait à `ST-AILLEURS` | 404 | 5 | 5 | aucun ; `parc.mouvement_refuse` reste sur le SERVER | 44 ms, 57,1 ms |
+| parc, lecture de `ST-AILLEURS` | 404 | 5 | 5 | aucun | 2,9 ms, 3,4 ms |
+
+En tout, 79 spans avant et 95 après (+16), tous sur les trois lectures. Les six `parc.disponibles` d'une liste du parc durent 4 ms en tout (0,7 ms chacun) ; vus depuis les locations, 6,5 ms (1,1 ms chacun). Aucun span ajouté ne porte d'événement `exception`, et les six requêtes en erreur n'en gagnent aucun : c'est l'effet attendu des deux gardes. Les durées sont celles d'une seule exécution, sur des services démarrés juste avant : `GET /locations` est la première lecture de la base des locations, d'où ses 450 ms des deux côtés ; les écarts entre avant et après restent de l'ordre de la variation d'une requête à l'autre, et on n'en tire aucune mesure du coût de l'agent.
+
+### La règle naïve, chiffrée
+
+Sans `SPAN_COURANT` ni `FAUTE_RECOPIE_PARAMETRE` (`preuves/spoon/<service>-naif.txt`), la règle annote 5 méthodes du parc au lieu de 2, et 4 des locations au lieu de 2 :
+
+| Méthode annotée en plus | Ce que cela casserait |
+| ----------------------- | --------------------- |
+| `ServiceParc.retirer`, `ServiceParc.deposer` | l'événement `parc.mouvement_refuse` quitte le span SERVER (contrôle 6 de B2, corrélation de B4), et l'exception, au message qui contient le code ou l'identifiant du vélo, est enregistrée |
+| `ServiceParc.station` | `GET /stations/<saisie>` : le message de `StationIntrouvable`, avec la saisie, part dans Jaeger (la requête hostile à l'adresse de §3) |
+| `ServiceLocations.location`, `ServiceLocations.rapport` | `GET /locations/<référence>` et son rapport : le message de `LocationIntrouvable`, avec la référence saisie, part dans Jaeger |
+
+Les deux clauses évitent donc 5 annotations sur 9 : plus de la moitié de ce qu'une règle naïve poserait serait une régression de confidentialité ou de structure.
+
+### Coûts
+
+- Un module de plus à construire (Spoon et ses dépendances : un jar de 15 Mo) et environ 80 s pour transformer, construire, tester et vérifier les deux copies.
+- Une règle à tenir à jour : la table des préfixes (une nouvelle classe de service arrête l'outil tant qu'on ne l'y ajoute pas) et les clauses d'exclusion, qui encodent des connaissances sur nos propres conventions (`refus`, messages des fautes).
+- Le code qui tourne n'est plus celui qu'on lit : les spans ajoutés n'apparaissent que dans la copie. Ici la copie n'est qu'une démonstration ; les services démarrés par `demarrer.mjs` restent ceux d'origine.
+- Des spans de plus à chaque requête, à exporter et à stocker.
+
+### Limites
+
+- La règle est syntaxique et ne regarde qu'une classe : un `Span.current()` atteint par une autre classe, ou une faute construite par une fabrique d'une autre classe, lui échappe. Elle ne voit pas non plus les données : elle écarte `station(String)` parce qu'un paramètre entre dans une exception, sans savoir si c'est une saisie.
+- Un message de faute fixe, comme celui d'`AbonneRefuse`, laisserait annoter la méthode : c'est voulu (`messageFixe` dans le module d'essai), mais l'agent enregistrerait alors la pile de l'exception.
+- Seules les méthodes sont visées, pas les constructeurs ; seul `src/main/java` est lu ; les méthodes implicites (accesseurs d'un record) ne sont pas listées.
+- `@WithSpan` ne fait rien sans l'agent : la transformation dépend du mode de démarrage.
+- La copie est réimprimée à la façon de Spoon : relue par un humain, elle diffère de l'original sur toute la mise en forme de l'unité touchée. La vérification ne porte que sur ce que le modèle de Spoon contient : un détail de mise en forme ou un commentaire que Spoon ne rattache à aucun élément ne serait pas comparé.

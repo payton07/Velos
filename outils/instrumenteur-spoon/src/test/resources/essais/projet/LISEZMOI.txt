@@ -1,0 +1,2 @@
+Module d'essai de l'instrumenteur : il n'est jamais compilé, seulement lu par Spoon.
+Ce fichier sert à vérifier qu'un fichier qui n'est pas du Java est recopié tel quel.
